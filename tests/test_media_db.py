@@ -34,7 +34,10 @@ async def sessions():
 
     async with maker.begin() as session:
         await session.execute(
-            text("TRUNCATE media_issue_reports, media_requests, media_allowlist CASCADE")
+            text(
+                "TRUNCATE guild_settings, media_issue_reports, "
+                "media_requests, media_allowlist CASCADE"
+            )
         )
 
     yield maker
@@ -222,3 +225,22 @@ async def test_create_issue_report_without_a_match_leaves_it_null(sessions) -> N
         reports = (await session.execute(select(MediaIssueReport))).scalars().all()
     assert len(reports) == 1
     assert reports[0].media_request_id is None
+
+
+async def test_get_media_channel_defaults_to_none(sessions) -> None:
+    async with sessions() as session:
+        assert await media_db.get_media_channel(session, 1) is None
+
+
+async def test_set_media_channel_persists_and_clears(sessions) -> None:
+    async with sessions.begin() as session:
+        await media_db.set_media_channel(session, 1, 999)
+
+    async with sessions() as session:
+        assert await media_db.get_media_channel(session, 1) == 999
+
+    async with sessions.begin() as session:
+        await media_db.set_media_channel(session, 1, None)
+
+    async with sessions() as session:
+        assert await media_db.get_media_channel(session, 1) is None

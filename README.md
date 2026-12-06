@@ -18,7 +18,8 @@ separate container over the private LAN.
 - `/balance` — cash, bank, and total for yourself or another member
 - `/deposit` and `/withdraw` — move money between cash and bank
 - `/pay` — send cash to another member
-- `/economy add` and `/economy remove` — owner-only currency creation and removal, audited
+- `/history` — paginated, filterable transaction ledger for your own account (or any member for admins)
+- `/economy add`, `/economy remove`, and `/economy audit` — admin currency creation/removal and audit log viewer
 - `/income add|remove|list` — attach a payout and cooldown to a Discord role
 - `/collect` — members collect every income role they hold that is ready
 - `/work`, `/crime`, `/steal`, `/slut` — active income, with per-guild odds, rewards and fines
@@ -32,9 +33,10 @@ separate container over the private LAN.
 - `/request_movie`, `/request_tv` — search Radarr/Sonarr and request with a button click; a daily
   poller replies in the request channel once the download finishes
 - `/media allow|revoke|list` — a single owner id controls the global allowlist of who can request
+- `/media channel set|clear|show` — per-server media broadcast channel for requests, issue reports, and download completions
 - `/report_issue` — flag a problem with something already in Plex, credited back to the original
   requester when a title match is found
-- A `MEDIA_LOG_CHANNEL_ID` channel logs every media request and issue report as it happens
+- A `MEDIA_LOG_CHANNEL_ID` channel logs every media request and issue report as it happens (deduped if it is the same channel as the server's media channel)
 - `/store list|buy|additem|edititem|removeitem` and `/inventory` — a per-guild store, buyable
   with the guild's currency, tracked in each member's inventory
 - Immediate economy-data deletion when a member leaves; game history anonymised, not erased
@@ -44,22 +46,23 @@ separate container over the private LAN.
 - Tested capability combining for members holding several administrative roles
 - Hardened `systemd` unit
 
-Transaction history (`/history`), per-guild narration editing (`/flavor`), interest, delegated
-permissions, and a web dashboard are next. The schema already supports the first four — see
-`ECONOMY_SPEC.md`.
+Per-guild narration editing (`/flavor`), interest, delegated permissions, and a web dashboard are
+next. The schema already supports the first three — see `ECONOMY_SPEC.md`.
 
 ### Command reference
 
 | Command | Who | What it does |
 |---|---|---|
 | `/setup` | Administrator | Opens the configuration wizard. Must be run before anything else — accounts have a foreign key to guild settings. |
-| `/settings` | Anyone | Shows currency, timezone, balance floors, and whether the economy is enabled. |
+| `/settings` | Anyone | Shows currency, timezone, balance floors, media channel, and whether the economy is enabled. |
 | `/balance [member]` | Anyone | Cash, bank, and total. Defaults to you. |
 | `/deposit <amount>` | Anyone | Cash into bank. Accepts `all`, `half`, `2.5k`, `1,000`. |
 | `/withdraw <amount>` | Anyone | Bank into cash. Same amount formats. |
 | `/pay <member> <amount>` | Anyone | Sends cash. Cannot overdraft, cannot target bots or yourself. |
+| `/history [member] [category] [page]` | Anyone (own) / Administrator (any member) | Paginated transaction history with optional category filtering (`banking`, `income`, `activities`, `games`, `store`, `admin`). |
 | `/economy add <member> <amount> [cash\|bank]` | Administrator | Creates currency. The only way money enters an economy. Writes a ledger entry and an audit event. |
 | `/economy remove <member> <amount> [cash\|bank]` | Administrator | Removes currency, stopping at the configured floor and reporting any shortfall. |
+| `/economy audit [member] [event_type] [page]` | Administrator | Paginated server audit log (`currency_created`, `currency_removed`, `game_complete`, `game_cancelled`). |
 | `/income add <role> <payout> <cooldown>` | Administrator | Attaches income to a role. Cooldowns accept `30m`, `12h`, `1d`, `1d12h`. Re-running updates the rule. |
 | `/income remove <role>` | Administrator | Stops a role paying and clears its cooldowns. |
 | `/income list` | Administrator | Every earning role, its payout and cadence. |
@@ -83,6 +86,9 @@ permissions, and a web dashboard are next. The schema already supports the first
 | `/media allow <member>` | The media owner | Grants a member access to `/request_movie` and `/request_tv`, in every server. |
 | `/media revoke <member>` | The media owner | Removes that access. |
 | `/media list` | The media owner | Everyone currently allowed to request media. |
+| `/media channel set <channel>` | Economy admin / Media owner | Sets this server's media broadcast channel for requests, issue reports, and download notifications. |
+| `/media channel clear` | Economy admin / Media owner | Clears this server's media broadcast channel (download notices fall back to the request channel). |
+| `/media channel show` | Anyone | Shows this server's configured media broadcast channel. |
 | `/report_issue <title> <issue>` | On the media allowlist | Flags a problem with something already in the library (wrong audio language, a bad rip, missing subtitles). Logged to the media log channel; links back to the original requester when the title matches a past request. |
 | `/store list` | Anyone | Shows what's for sale, with price, stock, and description. |
 | `/store buy <item> [quantity]` | Anyone | Buys an item with cash. Cannot overdraft; blocked once stock runs out. |
@@ -242,11 +248,17 @@ on it, via `/media allow` and `/media revoke` — deliberately **not** `BOT_OWNE
 support access can never silently double as media-request gatekeeping.
 
 A background loop checks Radarr/Sonarr once a day for anything still pending and, the moment a
-title has a file (movie) or every monitored episode does (series), replies in the channel the
-request was made in — not a DM, so the requester does not have to remember which show they asked
-for weeks ago.
+title has a file (movie) or every monitored episode does (series), posts a completion notice — to
+the server's configured media broadcast channel (`/media channel set`), or back in the channel the
+request was made in when none is set — not a DM, so the requester does not have to remember which
+show they asked for weeks ago.
 
-**Request and issue-report logging.** When `MEDIA_LOG_CHANNEL_ID` is set, every `/request_movie`/`/request_tv` posts a "who requested what" line there, and every `/report_issue` posts the reporter and their description — a dedicated channel rather than a DM, so the whole history stays visible and searchable instead of scattered across private messages. Leaving it unset does not break requests or reports; they just are not logged anywhere.
+**Per-server media channel & global logging.** Administrators (or `MEDIA_OWNER_ID`) can set a
+dedicated per-server channel with `/media channel set <channel>` (also shown in `/settings`). When
+set, request confirmations, `/report_issue` alerts, and download completion notices all post there.
+When `MEDIA_LOG_CHANNEL_ID` is also set in `bot.env`, every `/request_movie`, `/request_tv`, and
+`/report_issue` posts to that global log channel as well (automatically deduplicated if both point
+to the same channel). Leaving either unset does not break requests or reports.
 
 **`/report_issue <title> <issue>`** lets anyone on the media allowlist flag a problem with something already in the library — wrong-language audio, a bad rip, missing subtitles — separate from requesting something new. It is free text on both fields rather than a picker, since most of the library predates this bot and was never requested through it; if the title matches a past request, the log message credits the original requester.
 
@@ -327,7 +339,7 @@ shows them to administrators. Everything else is visible to every member.
 
 | Visible to administrators | Visible to everyone |
 |---|---|
-| `/setup`, `/economy add`, `/economy remove`, `/income add`, `/income remove`, `/income list`, `/activity set`, `/activity enable`, `/activity disable`, `/activity list` | `/settings`, `/balance`, `/deposit`, `/withdraw`, `/pay`, `/collect`, `/work`, `/crime`, `/steal`, `/slut`, `/hungrygames`, `/ping`, `/store`, `/inventory` |
+| `/setup`, `/economy add`, `/economy remove`, `/economy audit`, `/income add`, `/income remove`, `/income list`, `/activity set`, `/activity enable`, `/activity disable`, `/activity list` | `/settings`, `/balance`, `/deposit`, `/withdraw`, `/pay`, `/history`, `/collect`, `/work`, `/crime`, `/steal`, `/slut`, `/hungrygames`, `/ping`, `/store`, `/inventory` |
 
 Two things to know about this:
 

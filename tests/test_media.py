@@ -1,3 +1,9 @@
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import pytest
+
+from shadow_bot.cogs.media import MediaCog
 from shadow_bot.domain.media import (
     build_radarr_add_payload,
     build_sonarr_add_payload,
@@ -134,3 +140,154 @@ def test_filter_hidden_root_folders_empty_set_is_a_no_op() -> None:
         [{**RADARR_RESULT, "id": 2, "rootFolderPath": "/opt/plextnas/Movies_Private"}]
     )
     assert filter_hidden_root_folders([candidate], frozenset()) == [candidate]
+
+
+def test_media_cog_registers_channel_subgroup_under_media() -> None:
+    cog = MediaCog(None)  # type: ignore[arg-type]
+    top_level = {cmd.name: cmd for cmd in cog.get_app_commands()}
+    assert "channel" not in top_level
+    assert "media" in top_level
+    media_subcommands = {cmd.name: cmd for cmd in top_level["media"].commands}
+    assert {"allow", "revoke", "list", "channel"} <= set(media_subcommands)
+    channel_subcommands = {cmd.name for cmd in media_subcommands["channel"].commands}
+    assert channel_subcommands == {"set", "clear", "show"}
+
+
+def _make_media_bot(
+    *, log_channel_id: int | None = None, channels: dict[int, object] | None = None
+):
+    channels = channels or {}
+
+    class _SessionCM:
+        async def __aenter__(self):
+            return MagicMock()
+
+        async def __aexit__(self, *exc):
+            return False
+
+    class _Sessions:
+        def __call__(self):
+            return _SessionCM()
+
+        def begin(self):
+            return _SessionCM()
+
+    settings = SimpleNamespace(
+        media_owner_id=100,
+        bot_owner_ids=frozenset({200}),
+        media_log_channel_id=log_channel_id,
+        radarr_url="http://radarr.test",
+        radarr_api_key="key",
+        radarr_quality_profile_id=1,
+        radarr_root_folder="/movies",
+        sonarr_url=None,
+        sonarr_api_key=None,
+    )
+    bot = SimpleNamespace(
+        settings=settings,
+        database=SimpleNamespace(sessions=_Sessions()),
+        http_session=MagicMock(),
+        get_channel=lambda cid: channels.get(cid),
+        fetch_channel=AsyncMock(side_effect=lambda cid: channels[cid]),
+    )
+    return bot
+
+
+@pytest.mark.asyncio
+async def test_handle_selection_posts_to_media_channel_and_dedups_log_channel() -> None:
+    shared_channel = SimpleNamespace(id=500, send=AsyncMock())
+    bot = _make_media_bot(log_channel_id=500, channels={500: shared_channel})
+    cog = MediaCog(bot)  # type: ignore[arg-type]
+
+    interaction = SimpleNamespace(
+        user=SimpleNamespace(id=42, mention="<@42>"),
+        guild_id=1,
+        channel_id=999,
+        response=SimpleNamespace(defer=AsyncMock(), send_message=AsyncMock()),
+        followup=SimpleNamespace(send=AsyncMock()),
+    )
+    (candidate,) = parse_radarr_lookup([RADARR_RESULT])
+
+    with (
+        patch("shadow_bot.cogs.media.media_db.is_allowed", AsyncMock(return_value=True)),
+        patch("shadow_bot.cogs.media.media_db.create_request", AsyncMock()),
+        patch("shadow_bot.cogs.media.media_db.get_media_channel", AsyncMock(return_value=500)),
+        patch.object(
+            cog, "_radarr", return_value=SimpleNamespace(add=AsyncMock(return_value={"id": 77}))
+        ),
+    ):
+        await cog.handle_selection(interaction, candidate, "movie")
+
+    assert shared_channel.send.await_count == 1
+    assert "Arrival (2016)" in shared_channel.send.await_args.args[0]
+    assert "<#500>" in interaction.followup.send.await_args.args[0]
+
+
+@pytest.mark.asyncio
+async def test_report_issue_posts_to_both_server_and_distinct_global_log() -> None:
+    server_channel = SimpleNamespace(id=500, send=AsyncMock())
+    log_channel = SimpleNamespace(id=600, send=AsyncMock())
+    bot = _make_media_bot(log_channel_id=600, channels={500: server_channel, 600: log_channel})
+    cog = MediaCog(bot)  # type: ignore[arg-type]
+
+    interaction = SimpleNamespace(
+        user=SimpleNamespace(id=42, mention="<@42>"),
+        guild_id=1,
+        channel_id=999,
+        response=SimpleNamespace(send_message=AsyncMock()),
+    )
+
+    with (
+        patch("shadow_bot.cogs.media.media_db.is_allowed", AsyncMock(return_value=True)),
+        patch("shadow_bot.cogs.media.media_db.find_request_by_title", AsyncMock(return_value=None)),
+        patch("shadow_bot.cogs.media.media_db.create_issue_report", AsyncMock()),
+        patch("shadow_bot.cogs.media.media_db.get_media_channel", AsyncMock(return_value=500)),
+    ):
+        await cog.report_issue.callback(cog, interaction, "Arrival", "Wrong audio language")
+
+    assert server_channel.send.await_count == 1
+    assert log_channel.send.await_count == 1
+    assert "Wrong audio language" in server_channel.send.await_args.args[0]
+
+
+@pytest.mark.asyncio
+async def test_check_one_notifies_configured_media_channel_over_request_channel() -> None:
+    request_channel = SimpleNamespace(id=999, send=AsyncMock())
+    media_channel = SimpleNamespace(id=500, send=AsyncMock())
+    bot = _make_media_bot(channels={999: request_channel, 500: media_channel})
+    cog = MediaCog(bot)  # type: ignore[arg-type]
+
+    row = SimpleNamespace(
+        id="req-1",
+        guild_id=1,
+        channel_id=999,
+        requested_by=42,
+        media_type="movie",
+        external_id=77,
+        title="Arrival",
+        status="pending",
+    )
+
+    class _SessionCM:
+        async def __aenter__(self):
+            return SimpleNamespace(get=AsyncMock(return_value=row))
+
+        async def __aexit__(self, *exc):
+            return False
+
+    bot.database.sessions.begin = lambda: _SessionCM()
+
+    with (
+        patch.object(
+            cog,
+            "_radarr",
+            return_value=SimpleNamespace(get_movie=AsyncMock(return_value={"hasFile": True})),
+        ),
+        patch("shadow_bot.cogs.media.media_db.mark_downloaded", AsyncMock()),
+        patch("shadow_bot.cogs.media.media_db.get_media_channel", AsyncMock(return_value=500)),
+    ):
+        await cog._check_one(row)  # type: ignore[arg-type]
+
+    assert media_channel.send.await_count == 1
+    assert request_channel.send.await_count == 0
+    assert "Arrival" in media_channel.send.await_args.args[0]

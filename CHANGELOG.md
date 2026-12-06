@@ -5,12 +5,22 @@ All notable changes to Shadow Bot will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.12.0] - 2026-12-05
+
+### Added
+- **Transaction history (`/history`)**: Paginated, filterable ledger viewer reading `ledger_entries` with Prev/Next navigation buttons. Members can browse their own transaction history (filtered by `banking`, `income`, `activities`, `games`, `store`, or `admin`); economy administrators can also inspect another member's history. Handles split cash/bank fines, uncollected shortfalls, and anonymized departed counterparties cleanly.
+- **Economy audit log (`/economy audit`)**: Administrator-only paginated viewer over `audit_events`, filterable by affected member and event type (`currency_created`, `currency_removed`, `game_complete`, `game_cancelled`). No new database migration required — both commands read tables introduced in `0001_initial_economy`.
+
+### Fixed
+- **Timezone validation on Ubuntu 24.04+ (`tzdata`)**: Explicitly detect legacy fixed-offset abbreviations (`MST`, `EST`, `HST`, `CET`, `EET`, `WET`, `MET`) in `validate_timezone` so guild owners always receive the daylight-saving explanation even on Linux hosts without `tzdata-legacy`.
+
+## [0.11.0] - 2026-12-05
 
 ### Added
 - **Store and inventory (M11)**: `/store list|buy|additem|edititem|removeitem` and `/inventory`. Per-guild items, optional finite stock, cosmetic/inventory-only in this pass — purchases move cash and add to a member's inventory, nothing else. New tables `store_items` and `inventory_items` (migration `0007_store`); purchases write a `store_purchase` ledger entry through the existing `LedgerEntry.category` column.
 - **Plex request logging**: when `MEDIA_LOG_CHANNEL_ID` is set, every `/request_movie` and `/request_tv` posts a "who requested what" line to that channel.
 - **`/report_issue <title> <issue>`**: lets anyone on the media allowlist flag a problem with something already in the library (wrong audio language, a bad rip, missing subtitles), logged to the same channel and linked back to the original requester when the title matches a past request. New table `media_issue_reports` (migration `0008_media_issue_reports`).
+- **Per-guild media broadcast channel**: `/media channel set|clear|show` configures a per-server channel (`guild_settings.media_channel_id`, migration `0009_media_channel`) where media requests, `/report_issue` alerts, and download completion notices are posted (deduplicated against `MEDIA_LOG_CHANNEL_ID` when both point to the same channel). Also displayed in `/settings`.
 - **Private library filtering**: `RADARR_HIDDEN_ROOT_FOLDERS`/`SONARR_HIDDEN_ROOT_FOLDERS` (comma-separated root folder paths) drop matching titles from `/request_movie`/`/request_tv` search results entirely, rather than showing them with a disabled "already in library" button.
 - **Store items future-proofed for real effects**: `store_items` now carries `effect_type`/`effect_data` columns, unused by any code path yet (always `"none"`/`{}`), so a later "items can grant a role/unlock an activity" milestone needs a dispatcher, not another migration.
 

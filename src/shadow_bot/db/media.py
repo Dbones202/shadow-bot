@@ -16,7 +16,25 @@ from datetime import UTC, datetime
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from shadow_bot.db.models import MediaAllowlistEntry, MediaIssueReport, MediaRequest
+from shadow_bot.db.models import (
+    GuildSettings,
+    MediaAllowlistEntry,
+    MediaIssueReport,
+    MediaRequest,
+)
+
+
+async def get_media_channel(session: AsyncSession, guild_id: int) -> int | None:
+    settings = await session.get(GuildSettings, guild_id)
+    return settings.media_channel_id if settings else None
+
+
+async def set_media_channel(session: AsyncSession, guild_id: int, channel_id: int | None) -> None:
+    settings = await session.get(GuildSettings, guild_id)
+    if settings is None:
+        settings = GuildSettings(guild_id=guild_id)
+        session.add(settings)
+    settings.media_channel_id = channel_id
 
 
 async def is_allowed(session: AsyncSession, user_id: int) -> bool:

@@ -1,4 +1,5 @@
-"""Media requests: `/request_movie`, `/request_tv`, `/media allow|revoke|list`.
+"""Media requests: `/request_movie`, `/request_tv`, `/report_issue`,
+`/media allow|revoke|list`, and `/media channel set|clear|show`.
 
 Requests go through a Radarr/Sonarr `lookup` search so the requester can
 confirm they picked the right title before anything is added — no separate
@@ -24,6 +25,7 @@ from discord.ext import commands, tasks
 
 from shadow_bot.db import media as media_db
 from shadow_bot.db.models import MediaRequest
+from shadow_bot.domain.authority import has_admin_permission, is_economy_admin
 from shadow_bot.domain.media import (
     MediaCandidate,
     filter_hidden_root_folders,
@@ -87,9 +89,16 @@ class MediaCog(commands.Cog):
         name="media",
         description="Manage who can request movies and TV shows",
         guild_only=True,
-        # Every subcommand here is owner-gated in code (_is_owner), the same
-        # way GamesCog gates `start`/`cancel` — Discord's default permission
-        # system has no concept of "one specific user id".
+        # Subcommands check authority in code rather than declaring
+        # `default_permissions` on the group: `allow`/`revoke`/`list` are
+        # media-owner-only (`_is_owner`), `channel set`/`clear` allow media
+        # owner or economy admins (`_is_admin`), and `channel show` is open.
+    )
+
+    channel_group = app_commands.Group(
+        name="channel",
+        description="Configure this server's media broadcast channel",
+        parent=group,
     )
 
     def __init__(self, bot: EconomyBot) -> None:
@@ -106,6 +115,30 @@ class MediaCog(commands.Cog):
     def _is_owner(self, interaction: discord.Interaction) -> bool:
         owner_id = self.bot.settings.media_owner_id
         return owner_id is not None and interaction.user.id == owner_id
+
+    def _is_admin(self, interaction: discord.Interaction) -> bool:
+        return self._is_owner(interaction) or is_economy_admin(
+            interaction.user.id,
+            guild_owner_id=interaction.guild.owner_id if interaction.guild else None,
+            app_owner_ids=self.bot.settings.bot_owner_ids,
+            has_administrator=has_admin_permission(interaction.user),
+        )
+
+    async def _guild_media_channel(self, guild_id: int) -> discord.abc.Messageable | None:
+        async with self.bot.database.sessions() as session:
+            channel_id = await media_db.get_media_channel(session, guild_id)
+        if channel_id is None:
+            return None
+        channel = self.bot.get_channel(channel_id)
+        if channel is None:
+            try:
+                channel = await self.bot.fetch_channel(channel_id)
+            except discord.HTTPException:
+                LOGGER.warning(
+                    "Could not reach media channel %s for guild %s", channel_id, guild_id
+                )
+                return None
+        return channel
 
     def _radarr(self) -> RadarrClient:
         settings = self.bot.settings
@@ -172,6 +205,61 @@ class MediaCog(commands.Cog):
             return
         lines = [f"- {entry.username or entry.user_id} (<@{entry.user_id}>)" for entry in entries]
         await interaction.response.send_message("\n".join(lines), ephemeral=True)
+
+    # --- /media channel set|clear|show -------------------------------------
+
+    @channel_group.command(name="set", description="Set the channel where media notifications post")
+    @app_commands.describe(channel="The text channel for media requests and download notifications")
+    async def set_channel(
+        self, interaction: discord.Interaction, channel: discord.TextChannel
+    ) -> None:
+        if not self._is_admin(interaction):
+            await interaction.response.send_message(
+                "You need Administrator permission to configure the media channel.",
+                ephemeral=True,
+            )
+            return
+        assert interaction.guild_id is not None
+        async with self.bot.database.sessions.begin() as session:
+            await media_db.set_media_channel(session, interaction.guild_id, channel.id)
+        await interaction.response.send_message(
+            f"Media messages will now post to {channel.mention}.",
+            ephemeral=True,
+        )
+
+    @channel_group.command(name="clear", description="Clear this server's media broadcast channel")
+    async def clear_channel(self, interaction: discord.Interaction) -> None:
+        if not self._is_admin(interaction):
+            await interaction.response.send_message(
+                "You need Administrator permission to configure the media channel.",
+                ephemeral=True,
+            )
+            return
+        assert interaction.guild_id is not None
+        async with self.bot.database.sessions.begin() as session:
+            await media_db.set_media_channel(session, interaction.guild_id, None)
+        await interaction.response.send_message(
+            "Media channel cleared. Download notifications will post to whichever "
+            "channel the request was made in.",
+            ephemeral=True,
+        )
+
+    @channel_group.command(name="show", description="Show this server's media broadcast channel")
+    async def show_channel(self, interaction: discord.Interaction) -> None:
+        assert interaction.guild_id is not None
+        async with self.bot.database.sessions() as session:
+            channel_id = await media_db.get_media_channel(session, interaction.guild_id)
+        if channel_id:
+            await interaction.response.send_message(
+                f"Media messages post to <#{channel_id}>.",
+                ephemeral=True,
+            )
+        else:
+            await interaction.response.send_message(
+                "No dedicated media channel is set. Notifications post to whichever "
+                "channel the request was made in.",
+                ephemeral=True,
+            )
 
     # --- /request_movie, /request_tv ---------------------------------------
 
@@ -294,19 +382,40 @@ class MediaCog(commands.Cog):
                 year=candidate.year,
             )
 
-        await interaction.followup.send(
-            f"Requested **{candidate.display_title}**. "
-            f"I'll reply in this channel once it's downloaded.",
-            ephemeral=True,
+        server_channel = await self._guild_media_channel(interaction.guild_id)
+        if server_channel is not None:
+            await interaction.followup.send(
+                f"Requested **{candidate.display_title}**. "
+                f"I'll post in <#{server_channel.id}> once it's downloaded.",
+                ephemeral=True,
+            )
+        else:
+            await interaction.followup.send(
+                f"Requested **{candidate.display_title}**. "
+                f"I'll reply in this channel once it's downloaded.",
+                ephemeral=True,
+            )
+
+        kind = "movie" if media_type == "movie" else "TV show"
+        notice = (
+            f"\U0001f4e5 {interaction.user.mention} requested the {kind} "
+            f"**{candidate.display_title}**."
         )
 
+        if server_channel is not None:
+            try:
+                await server_channel.send(notice)
+            except discord.HTTPException:
+                LOGGER.warning(
+                    "Could not post media request notice to server channel %s", server_channel.id
+                )
+
         channel = await self._log_channel()
-        if channel is not None:
-            kind = "movie" if media_type == "movie" else "TV show"
-            await channel.send(
-                f"\U0001f4e5 {interaction.user.mention} requested the {kind} "
-                f"**{candidate.display_title}**."
-            )
+        if channel is not None and (server_channel is None or channel.id != server_channel.id):
+            try:
+                await channel.send(notice)
+            except discord.HTTPException:
+                LOGGER.warning("Could not post media request notice to global log")
 
     # --- Issue reports -------------------------------------------------------
 
@@ -342,15 +451,29 @@ class MediaCog(commands.Cog):
             f"Reported an issue with **{title}**. Thanks — I've flagged it.", ephemeral=True
         )
 
+        server_channel = await self._guild_media_channel(interaction.guild_id)
+        lines = [
+            f"\u26a0\ufe0f {interaction.user.mention} reported an issue with **{title}**:",
+            issue,
+        ]
+        if matched is not None and matched.requested_by != interaction.user.id:
+            lines.append(f"-# Originally requested by <@{matched.requested_by}>")
+        report_text = "\n".join(lines)
+
+        if server_channel is not None:
+            try:
+                await server_channel.send(report_text)
+            except discord.HTTPException:
+                LOGGER.warning(
+                    "Could not post issue report to server channel %s", server_channel.id
+                )
+
         channel = await self._log_channel()
-        if channel is not None:
-            lines = [
-                f"\u26a0\ufe0f {interaction.user.mention} reported an issue with **{title}**:",
-                issue,
-            ]
-            if matched is not None and matched.requested_by != interaction.user.id:
-                lines.append(f"-# Originally requested by <@{matched.requested_by}>")
-            await channel.send("\n".join(lines))
+        if channel is not None and (server_channel is None or channel.id != server_channel.id):
+            try:
+                await channel.send(report_text)
+            except discord.HTTPException:
+                LOGGER.warning("Could not post issue report to global log")
 
     async def _log_channel(self) -> discord.abc.Messageable | None:
         """The dedicated channel for "who requested what" and issue-report
@@ -419,6 +542,9 @@ class MediaCog(commands.Cog):
                 return
             await media_db.mark_downloaded(session, row)
             channel_id, requested_by, title = row.channel_id, row.requested_by, row.title
+            media_channel_id = await media_db.get_media_channel(session, row.guild_id)
+            if media_channel_id is not None:
+                channel_id = media_channel_id
 
         channel = self.bot.get_channel(channel_id)
         if channel is None:
@@ -427,7 +553,10 @@ class MediaCog(commands.Cog):
             except discord.HTTPException:
                 LOGGER.warning("Could not reach channel %s to notify about %s", channel_id, title)
                 return
-        await channel.send(f"<@{requested_by}> **{title}** has finished downloading.")
+        try:
+            await channel.send(f"<@{requested_by}> **{title}** has finished downloading.")
+        except discord.HTTPException:
+            LOGGER.warning("Failed to send download notice to channel %s", channel_id)
 
 
 async def setup(bot: EconomyBot) -> None:

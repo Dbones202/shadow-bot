@@ -18,6 +18,12 @@ MAX_SYMBOL_LENGTH = 100
 #: Discord custom emoji, e.g. <:gold:12345> or animated <a:spin:12345>.
 _CUSTOM_EMOJI = re.compile(r"^<a?:[A-Za-z0-9_]{2,32}:\d{15,25}>$")
 
+#: Legacy fixed-offset IANA abbreviations that never adjust for daylight saving.
+#: Newer Linux tzdata packages (Ubuntu 24.04+ without tzdata-legacy) omit them
+#: from `/usr/share/zoneinfo`, so check them explicitly before `available_timezones()`
+#: so guild owners always get the daylight-saving explanation regardless of host OS.
+_FIXED_OFFSET_ABBREVS = frozenset({"EST", "MST", "HST", "CET", "EET", "WET", "MET"})
+
 
 class SettingError(ValueError):
     """Raised when a submitted setting cannot be accepted."""
@@ -80,6 +86,13 @@ def validate_timezone(value: str) -> str:
     name = value.strip()
     if not name:
         raise SettingError("Timezone cannot be empty.")
+
+    if name.upper() in _FIXED_OFFSET_ABBREVS:
+        raise SettingError(
+            f"`{name.upper()}` is a fixed offset that never adjusts for daylight saving, "
+            "so scheduled payouts would drift by an hour for part of the year. "
+            "Use the Region/City form instead, such as `America/Denver`."
+        )
 
     zones = available_timezones()
     canonical: str | None = None
