@@ -38,6 +38,7 @@ AUDIT_EVENT_CHOICES = [
     app_commands.Choice(name="All events", value="all"),
     app_commands.Choice(name="Currency created", value="currency_created"),
     app_commands.Choice(name="Currency removed", value="currency_removed"),
+    app_commands.Choice(name="Bank interest paid", value="interest_paid"),
     app_commands.Choice(name="Game complete", value="game_complete"),
     app_commands.Choice(name="Game cancelled", value="game_cancelled"),
 ]
