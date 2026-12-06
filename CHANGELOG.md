@@ -11,6 +11,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Transaction history (`/history`)**: Paginated, filterable ledger viewer reading `ledger_entries` with Prev/Next navigation buttons. Members can browse their own transaction history (filtered by `banking`, `income`, `activities`, `games`, `store`, or `admin`); economy administrators can also inspect another member's history. Handles split cash/bank fines, uncollected shortfalls, and anonymized departed counterparties cleanly.
 - **Economy audit log (`/economy audit`)**: Administrator-only paginated viewer over `audit_events`, filterable by affected member and event type (`currency_created`, `currency_removed`, `game_complete`, `game_cancelled`). No new database migration required — both commands read tables introduced in `0001_initial_economy`.
 
+### Fixed
+- **Timezone validation on Ubuntu 24.04+ (`tzdata`)**: Explicitly detect legacy fixed-offset abbreviations (`MST`, `EST`, `HST`, `CET`, `EET`, `WET`, `MET`) in `validate_timezone` so guild owners always receive the daylight-saving explanation even on Linux hosts without `tzdata-legacy`.
+
 ## [0.11.0] - 2026-12-05
 
 ### Added
