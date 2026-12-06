@@ -1,4 +1,4 @@
-"""Member-facing balance commands: `/balance`, `/deposit`, `/withdraw`, `/pay`."""
+"""Member-facing economy commands: `/balance`, `/deposit`, `/withdraw`, `/pay`, `/history`."""
 
 from __future__ import annotations
 
@@ -10,9 +10,18 @@ from discord import app_commands
 from discord.ext import commands
 
 from shadow_bot.db import economy
+from shadow_bot.db import history as history_db
 from shadow_bot.db.models import GuildSettings
 from shadow_bot.domain.amounts import AmountError, CurrencyStyle, format_money, parse_amount
+from shadow_bot.domain.authority import has_admin_permission, is_economy_admin
 from shadow_bot.domain.banking import BankingError, spendable
+from shadow_bot.domain.history import (
+    PAGE_SIZE,
+    PageWindow,
+    categories_for_filter,
+    compute_page,
+    format_ledger_line,
+)
 
 if TYPE_CHECKING:
     from shadow_bot.bot import EconomyBot
@@ -21,6 +30,83 @@ LOGGER = logging.getLogger(__name__)
 
 NOT_CONFIGURED = "This server has no economy yet. The server owner can create one with `/setup`."
 DISABLED = "The economy is currently disabled on this server."
+
+HISTORY_CATEGORY_CHOICES = [
+    app_commands.Choice(name="All", value="all"),
+    app_commands.Choice(name="Banking (deposit, withdraw, pay)", value="banking"),
+    app_commands.Choice(name="Income (role income, interest)", value="income"),
+    app_commands.Choice(name="Activities (work, crime, steal, slut)", value="activities"),
+    app_commands.Choice(name="Games (entry, refund, prize)", value="games"),
+    app_commands.Choice(name="Store purchases", value="store"),
+    app_commands.Choice(name="Admin adjustments", value="admin"),
+]
+
+
+class HistoryPagerView(discord.ui.View):
+    """Prev/Next pager for `/history`, locked to the user who ran the command."""
+
+    def __init__(
+        self,
+        cog: EconomyCog,
+        *,
+        viewer_id: int,
+        guild_id: int,
+        target_id: int,
+        target_name: str,
+        category_filter: str | None,
+        category_label: str | None,
+        style: CurrencyStyle,
+        window: PageWindow,
+    ) -> None:
+        super().__init__(timeout=180)
+        self._cog = cog
+        self._viewer_id = viewer_id
+        self._guild_id = guild_id
+        self._target_id = target_id
+        self._target_name = target_name
+        self._category_filter = category_filter
+        self._category_label = category_label
+        self._style = style
+        self._page = window.page
+        self._sync_buttons(window)
+
+    def _sync_buttons(self, window: PageWindow) -> None:
+        self.prev_button.disabled = not window.has_prev
+        self.next_button.disabled = not window.has_next
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self._viewer_id:
+            await interaction.response.send_message(
+                "Run `/history` yourself to browse transactions.", ephemeral=True
+            )
+            return False
+        return True
+
+    async def _turn(self, interaction: discord.Interaction, delta: int) -> None:
+        embed, window = await self._cog._build_history_embed(
+            guild_id=self._guild_id,
+            target_id=self._target_id,
+            target_name=self._target_name,
+            category_filter=self._category_filter,
+            category_label=self._category_label,
+            style=self._style,
+            page=self._page + delta,
+        )
+        self._page = window.page
+        self._sync_buttons(window)
+        await interaction.response.edit_message(embed=embed, view=self)
+
+    @discord.ui.button(label="Previous", style=discord.ButtonStyle.secondary)
+    async def prev_button(
+        self, interaction: discord.Interaction, button: discord.ui.Button[HistoryPagerView]
+    ) -> None:
+        await self._turn(interaction, -1)
+
+    @discord.ui.button(label="Next", style=discord.ButtonStyle.secondary)
+    async def next_button(
+        self, interaction: discord.Interaction, button: discord.ui.Button[HistoryPagerView]
+    ) -> None:
+        await self._turn(interaction, 1)
 
 
 class EconomyCog(commands.Cog):
@@ -189,6 +275,128 @@ class EconomyCog(commands.Cog):
             member.id,
             value,
         )
+
+    async def _build_history_embed(
+        self,
+        *,
+        guild_id: int,
+        target_id: int,
+        target_name: str,
+        category_filter: str | None,
+        category_label: str | None,
+        style: CurrencyStyle,
+        page: int,
+    ) -> tuple[discord.Embed, PageWindow]:
+        categories = categories_for_filter(category_filter)
+        requested_page = max(1, page)
+        offset = (requested_page - 1) * PAGE_SIZE
+        async with self.bot.database.sessions() as session:
+            rows, total = await history_db.list_member_history(
+                session,
+                guild_id,
+                target_id,
+                categories=categories,
+                limit=PAGE_SIZE,
+                offset=offset,
+            )
+            window = compute_page(requested_page, total, page_size=PAGE_SIZE)
+            if total > 0 and window.page != requested_page:
+                rows, total = await history_db.list_member_history(
+                    session,
+                    guild_id,
+                    target_id,
+                    categories=categories,
+                    limit=window.limit,
+                    offset=window.offset,
+                )
+
+        title = f"{target_name}'s transaction history"
+        if category_label:
+            title += f" — {category_label}"
+
+        if not rows:
+            description = (
+                "No matching transactions found."
+                if category_filter and category_filter != "all"
+                else "No transactions recorded yet."
+            )
+        else:
+            description = "\n".join(format_ledger_line(row, style) for row in rows)
+
+        embed = discord.Embed(title=title, description=description, color=discord.Color.blurple())
+        entry_word = "entry" if total == 1 else "entries"
+        embed.set_footer(
+            text=f"Page {window.page} of {window.total_pages} · {total:,} {entry_word}"
+        )
+        return embed, window
+
+    @app_commands.command(name="history", description="View recent currency transactions")
+    @app_commands.describe(
+        member="Whose history to view (defaults to you; admins can view other members)",
+        category="Filter by transaction category",
+        page="Page number (10 entries per page)",
+    )
+    @app_commands.choices(category=HISTORY_CATEGORY_CHOICES)
+    @app_commands.guild_only()
+    async def history(
+        self,
+        interaction: discord.Interaction,
+        member: discord.Member | None = None,
+        category: app_commands.Choice[str] | None = None,
+        page: app_commands.Range[int, 1] = 1,
+    ) -> None:
+        settings = await self._settings_or_reply(interaction)
+        if settings is None:
+            return
+
+        target = member or interaction.user
+        if isinstance(target, discord.Member) and target.bot:
+            await interaction.response.send_message("Bots do not hold accounts.", ephemeral=True)
+            return
+
+        if target.id != interaction.user.id and not is_economy_admin(
+            interaction.user.id,
+            guild_owner_id=interaction.guild.owner_id if interaction.guild else None,
+            app_owner_ids=self.bot.settings.bot_owner_ids,
+            has_administrator=has_admin_permission(interaction.user),
+        ):
+            await interaction.response.send_message(
+                "You can only view your own transaction history. "
+                "Administrators can inspect other members.",
+                ephemeral=True,
+            )
+            return
+
+        assert interaction.guild_id is not None
+        style = CurrencyStyle.from_settings(settings)
+        category_value = category.value if category else None
+        category_label = (
+            category.name.split(" (", 1)[0] if category and category.value != "all" else None
+        )
+        embed, window = await self._build_history_embed(
+            guild_id=interaction.guild_id,
+            target_id=target.id,
+            target_name=target.display_name,
+            category_filter=category_value,
+            category_label=category_label,
+            style=style,
+            page=page,
+        )
+        if window.total_pages > 1:
+            view = HistoryPagerView(
+                self,
+                viewer_id=interaction.user.id,
+                guild_id=interaction.guild_id,
+                target_id=target.id,
+                target_name=target.display_name,
+                category_filter=category_value,
+                category_label=category_label,
+                style=style,
+                window=window,
+            )
+            await interaction.response.send_message(embed=embed, view=view, ephemeral=True)
+        else:
+            await interaction.response.send_message(embed=embed, ephemeral=True)
 
 
 async def setup(bot: commands.Bot) -> None:

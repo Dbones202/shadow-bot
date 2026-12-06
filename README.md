@@ -18,7 +18,8 @@ separate container over the private LAN.
 - `/balance` — cash, bank, and total for yourself or another member
 - `/deposit` and `/withdraw` — move money between cash and bank
 - `/pay` — send cash to another member
-- `/economy add` and `/economy remove` — owner-only currency creation and removal, audited
+- `/history` — paginated, filterable transaction ledger for your own account (or any member for admins)
+- `/economy add`, `/economy remove`, and `/economy audit` — admin currency creation/removal and audit log viewer
 - `/income add|remove|list` — attach a payout and cooldown to a Discord role
 - `/collect` — members collect every income role they hold that is ready
 - `/work`, `/crime`, `/steal`, `/slut` — active income, with per-guild odds, rewards and fines
@@ -45,9 +46,8 @@ separate container over the private LAN.
 - Tested capability combining for members holding several administrative roles
 - Hardened `systemd` unit
 
-Transaction history (`/history`), per-guild narration editing (`/flavor`), interest, delegated
-permissions, and a web dashboard are next. The schema already supports the first four — see
-`ECONOMY_SPEC.md`.
+Per-guild narration editing (`/flavor`), interest, delegated permissions, and a web dashboard are
+next. The schema already supports the first three — see `ECONOMY_SPEC.md`.
 
 ### Command reference
 
@@ -59,8 +59,10 @@ permissions, and a web dashboard are next. The schema already supports the first
 | `/deposit <amount>` | Anyone | Cash into bank. Accepts `all`, `half`, `2.5k`, `1,000`. |
 | `/withdraw <amount>` | Anyone | Bank into cash. Same amount formats. |
 | `/pay <member> <amount>` | Anyone | Sends cash. Cannot overdraft, cannot target bots or yourself. |
+| `/history [member] [category] [page]` | Anyone (own) / Administrator (any member) | Paginated transaction history with optional category filtering (`banking`, `income`, `activities`, `games`, `store`, `admin`). |
 | `/economy add <member> <amount> [cash\|bank]` | Administrator | Creates currency. The only way money enters an economy. Writes a ledger entry and an audit event. |
 | `/economy remove <member> <amount> [cash\|bank]` | Administrator | Removes currency, stopping at the configured floor and reporting any shortfall. |
+| `/economy audit [member] [event_type] [page]` | Administrator | Paginated server audit log (`currency_created`, `currency_removed`, `game_complete`, `game_cancelled`). |
 | `/income add <role> <payout> <cooldown>` | Administrator | Attaches income to a role. Cooldowns accept `30m`, `12h`, `1d`, `1d12h`. Re-running updates the rule. |
 | `/income remove <role>` | Administrator | Stops a role paying and clears its cooldowns. |
 | `/income list` | Administrator | Every earning role, its payout and cadence. |
@@ -337,7 +339,7 @@ shows them to administrators. Everything else is visible to every member.
 
 | Visible to administrators | Visible to everyone |
 |---|---|
-| `/setup`, `/economy add`, `/economy remove`, `/income add`, `/income remove`, `/income list`, `/activity set`, `/activity enable`, `/activity disable`, `/activity list` | `/settings`, `/balance`, `/deposit`, `/withdraw`, `/pay`, `/collect`, `/work`, `/crime`, `/steal`, `/slut`, `/hungrygames`, `/ping`, `/store`, `/inventory` |
+| `/setup`, `/economy add`, `/economy remove`, `/economy audit`, `/income add`, `/income remove`, `/income list`, `/activity set`, `/activity enable`, `/activity disable`, `/activity list` | `/settings`, `/balance`, `/deposit`, `/withdraw`, `/pay`, `/history`, `/collect`, `/work`, `/crime`, `/steal`, `/slut`, `/hungrygames`, `/ping`, `/store`, `/inventory` |
 
 Two things to know about this:
 
