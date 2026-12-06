@@ -22,6 +22,7 @@ separate container over the private LAN.
 - `/economy add`, `/economy remove`, and `/economy audit` — admin currency creation/removal and audit log viewer
 - `/income add|remove|list` — attach a payout and cooldown to a Discord role
 - `/collect` — members collect every income role they hold that is ready
+- `/interest set|enable|disable|show` — automated weekly bank interest on positive bank balances, scheduled in each server's configured timezone with restart-safe idempotency
 - `/work`, `/crime`, `/steal`, `/slut` — active income, with per-guild odds, rewards and fines
 - `/activity set|enable|disable|list` — configure every number an activity uses
 - `/hungrygames start|join|status|cancel` — a paced elimination game with a shared pot
@@ -46,9 +47,9 @@ separate container over the private LAN.
 - Tested capability combining for members holding several administrative roles
 - Hardened `systemd` unit
 
-Automated bank interest, delegated permissions, store item effects, additional games (Roulette,
-Never Have I Ever, Truth or Dare), and a web dashboard are next. The schema already supports
-interest and delegated permissions — see `ECONOMY_SPEC.md`.
+Delegated permissions, store item effects, additional games (Roulette, Never Have I Ever, Truth
+or Dare), and a web dashboard are next. The schema already supports delegated permissions — see
+`ECONOMY_SPEC.md`.
 
 ### Command reference
 
@@ -63,7 +64,10 @@ interest and delegated permissions — see `ECONOMY_SPEC.md`.
 | `/history [member] [category] [page]` | Anyone (own) / Administrator (any member) | Paginated transaction history with optional category filtering (`banking`, `income`, `activities`, `games`, `store`, `admin`). |
 | `/economy add <member> <amount> [cash\|bank]` | Administrator | Creates currency. The only way money enters an economy. Writes a ledger entry and an audit event. |
 | `/economy remove <member> <amount> [cash\|bank]` | Administrator | Removes currency, stopping at the configured floor and reporting any shortfall. |
-| `/economy audit [member] [event_type] [page]` | Administrator | Paginated server audit log (`currency_created`, `currency_removed`, `game_complete`, `game_cancelled`). |
+| `/economy audit [member] [event_type] [page]` | Administrator | Paginated server audit log (`currency_created`, `currency_removed`, `interest_paid`, `game_complete`, `game_cancelled`). |
+| `/interest set <rate> <weekday> [time] [enabled]` | Administrator | Configures weekly bank interest (`2.5%` or `0.025`), weekday, and local time in the server's timezone. |
+| `/interest enable\|disable` | Administrator | Turns automated bank interest on or off without losing the schedule. |
+| `/interest show` | Administrator | Displays current interest settings, next payout countdown, live balance estimate, and recent runs. |
 | `/income add <role> <payout> <cooldown>` | Administrator | Attaches income to a role. Cooldowns accept `30m`, `12h`, `1d`, `1d12h`. Re-running updates the rule. |
 | `/income remove <role>` | Administrator | Stops a role paying and clears its cooldowns. |
 | `/income list` | Administrator | Every earning role, its payout and cadence. |
@@ -345,7 +349,7 @@ shows them to administrators. Everything else is visible to every member.
 
 | Visible to administrators | Visible to everyone |
 |---|---|
-| `/setup`, `/economy add`, `/economy remove`, `/economy audit`, `/income add`, `/income remove`, `/income list`, `/activity set`, `/activity enable`, `/activity disable`, `/activity list`, `/flavor add`, `/flavor list`, `/flavor remove`, `/flavor reset`, `/flavor placeholders` | `/settings`, `/balance`, `/deposit`, `/withdraw`, `/pay`, `/history`, `/collect`, `/work`, `/crime`, `/steal`, `/slut`, `/hungrygames`, `/ping`, `/store`, `/inventory` |
+| `/setup`, `/economy add`, `/economy remove`, `/economy audit`, `/income add`, `/income remove`, `/income list`, `/interest set`, `/interest enable`, `/interest disable`, `/interest show`, `/activity set`, `/activity enable`, `/activity disable`, `/activity list`, `/flavor add`, `/flavor list`, `/flavor remove`, `/flavor reset`, `/flavor placeholders` | `/settings`, `/balance`, `/deposit`, `/withdraw`, `/pay`, `/history`, `/collect`, `/work`, `/crime`, `/steal`, `/slut`, `/hungrygames`, `/ping`, `/store`, `/inventory` |
 
 Two things to know about this:
 

@@ -39,6 +39,7 @@ CATEGORY_FILTERS: dict[str, tuple[str, ...]] = {
 AUDIT_EVENT_TYPES: tuple[str, ...] = (
     "currency_created",
     "currency_removed",
+    "interest_paid",
     "game_complete",
     "game_cancelled",
 )
@@ -265,6 +266,10 @@ def format_audit_line(row: AuditRow, style: CurrencyStyle) -> str:
             f"**Currency removed** · {actor} → {subject} · "
             f"-{format_money(removed, style)} ({source}{auth_note}){shortfall}"
         )
+    elif row.event_type == "interest_paid":
+        accounts = _int_detail(row.details, "accounts_paid") or 0
+        total = _int_detail(row.details, "total_paid") or 0
+        body = f"**Bank interest paid** · {accounts:,} account(s) · +{format_money(total, style)}"
     elif row.event_type == "game_complete":
         num = row.details.get("game_number")
         pot = _int_detail(row.details, "pot")

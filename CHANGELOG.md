@@ -5,6 +5,16 @@ All notable changes to Shadow Bot will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.14.0] - 2026-12-06
+
+### Added
+- **Automated weekly bank interest (`/interest`)**:
+  - `/interest set <rate> <weekday> [time] [enabled]`, `/interest enable`, `/interest disable`, and `/interest show` configure per-guild weekly interest in the server's IANA timezone, with a live payout estimate and recent run history.
+  - Background scheduler (`InterestCog`, every 5 minutes) pays positive bank balances only, using half-up whole-integer rounding (`ROUND_HALF_UP`) and BIGINT overflow headroom protection.
+  - Idempotent and concurrent-safe via `interest_runs`'s unique `(guild_id, period_start_utc)` constraint (`INSERT ... ON CONFLICT DO NOTHING RETURNING id`) and `policy.updated_at` anti-retroactive guard, so restarts or mid-week edits never double-pay or retroactively fire prior weeks.
+  - Writes `LedgerEntry(category="interest")` rows sharing the run's correlation ID and records an `AuditEvent(event_type="interest_paid")` visible in `/economy audit`.
+  - No database migration required — uses the `interest_policies` and `interest_runs` tables introduced in `0001_initial_economy`.
+
 ## [0.13.0] - 2026-12-05
 
 ### Added
