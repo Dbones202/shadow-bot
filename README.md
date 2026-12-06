@@ -28,7 +28,7 @@ separate container over the private LAN.
 - `/gameconfig show|set` — rename the game per server, set pacing, style, spoilers and card mode
 - A join button on the signup message, and a generated battle card each round
 - `/leaderboard` and `/gamestats` — nine statistics over every completed game
-- Editable narration — every activity and game line comes from a plain text file
+- Editable narration — global defaults live in plain text files (`EVENTS_DIR`), and each server can add, list, remove, or reset custom per-guild lines live from Discord with `/flavor add|list|remove|reset|placeholders`
 - `/ping` — Discord gateway latency and PostgreSQL reachability
 - `/request_movie`, `/request_tv` — search Radarr/Sonarr and request with a button click; a daily
   poller replies in the request channel once the download finishes
@@ -46,8 +46,9 @@ separate container over the private LAN.
 - Tested capability combining for members holding several administrative roles
 - Hardened `systemd` unit
 
-Per-guild narration editing (`/flavor`), interest, delegated permissions, and a web dashboard are
-next. The schema already supports the first three — see `ECONOMY_SPEC.md`.
+Automated bank interest, delegated permissions, store item effects, additional games (Roulette,
+Never Have I Ever, Truth or Dare), and a web dashboard are next. The schema already supports
+interest and delegated permissions — see `ECONOMY_SPEC.md`.
 
 ### Command reference
 
@@ -80,6 +81,11 @@ next. The schema already supports the first three — see `ECONOMY_SPEC.md`.
 | `/gameconfig set [name] [round_time] [signup] [default_style] [spoiler_percent] [battle_cards]` | Administrator | Changes any of the above. Games already running keep their own pacing. |
 | `/leaderboard [stat]` | Anyone | Wins, kills, times killed, arena deaths, games played, win rate, winnings, average finish, best kill streak. |
 | `/gamestats [member]` | Anyone | One member's full record. Defaults to you. |
+| `/flavor add <category> <outcome> <text>` | Administrator | Adds a custom per-server narration line with placeholder validation and a live preview. |
+| `/flavor list [category] [outcome] [page]` | Administrator | Overview of custom vs default line counts per section, or paginated custom lines for one section. |
+| `/flavor remove <line>` | Administrator | Removes one custom narration line by autocomplete or short ID prefix. |
+| `/flavor reset <category> <outcome>` | Administrator | Clears all custom lines for a section so the server uses the default library again. |
+| `/flavor placeholders <category> <outcome>` | Administrator | Lists valid `{placeholders}` and sample rendered values for a section. |
 | `/ping` | Anyone | Connectivity check. |
 | `/request_movie <title>` | On the media allowlist | Searches Radarr, shows up to 5 results with poster, title(year), and an IMDb link; a button adds the pick. |
 | `/request_tv <title>` | On the media allowlist | Same, against Sonarr. Requests the whole series — every season monitored and searched. |
@@ -339,7 +345,7 @@ shows them to administrators. Everything else is visible to every member.
 
 | Visible to administrators | Visible to everyone |
 |---|---|
-| `/setup`, `/economy add`, `/economy remove`, `/economy audit`, `/income add`, `/income remove`, `/income list`, `/activity set`, `/activity enable`, `/activity disable`, `/activity list` | `/settings`, `/balance`, `/deposit`, `/withdraw`, `/pay`, `/history`, `/collect`, `/work`, `/crime`, `/steal`, `/slut`, `/hungrygames`, `/ping`, `/store`, `/inventory` |
+| `/setup`, `/economy add`, `/economy remove`, `/economy audit`, `/income add`, `/income remove`, `/income list`, `/activity set`, `/activity enable`, `/activity disable`, `/activity list`, `/flavor add`, `/flavor list`, `/flavor remove`, `/flavor reset`, `/flavor placeholders` | `/settings`, `/balance`, `/deposit`, `/withdraw`, `/pay`, `/history`, `/collect`, `/work`, `/crime`, `/steal`, `/slut`, `/hungrygames`, `/ping`, `/store`, `/inventory` |
 
 Two things to know about this:
 

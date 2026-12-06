@@ -5,6 +5,17 @@ All notable changes to Shadow Bot will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.13.0] - 2026-12-05
+
+### Added
+- **Per-guild narration editing (`/flavor`)**: Administrators can customize narration lines per server directly from Discord without touching files or restarting the bot:
+  - `/flavor add <category> <outcome> <text>` validates sections, single-line length, duplicates, and `{placeholder}` names, returning a live preview in the server's currency style.
+  - `/flavor list [category] [outcome] [page]` shows an overview of custom vs default counts across all 16 sections, or paginated custom lines (with Prev/Next buttons) for a chosen section.
+  - `/flavor remove <line>` removes a line via autocomplete or short UUID prefix, automatically restoring defaults when the last custom line is removed.
+  - `/flavor reset <category> <outcome>` clears all custom overrides for a section so it falls back to the shipped / `EVENTS_DIR` defaults.
+  - `/flavor placeholders <category> <outcome>` lists every valid placeholder and sample values for that section.
+  - No database migration required — writes to the existing `flavor_texts` table already read by `NarrationLibrary`.
+
 ## [0.12.0] - 2026-12-05
 
 ### Added
