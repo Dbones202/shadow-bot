@@ -53,6 +53,7 @@ class GuildSettings(TimestampMixin, Base):
     cash_floor: Mapped[int] = mapped_column(BigInteger, default=-1_000, nullable=False)
     bank_floor: Mapped[int] = mapped_column(BigInteger, default=-10_000, nullable=False)
     audit_channel_id: Mapped[int | None] = mapped_column(BigInteger)
+    media_channel_id: Mapped[int | None] = mapped_column(BigInteger)
     economy_enabled: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
 
     # --- Games -------------------------------------------------------------

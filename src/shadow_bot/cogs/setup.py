@@ -202,6 +202,11 @@ class EconomySetupCog(commands.Cog):
             value="Enabled" if settings.economy_enabled else "Disabled",
             inline=False,
         )
+        embed.add_field(
+            name="Media channel",
+            value=f"<#{settings.media_channel_id}>" if settings.media_channel_id else "Not set",
+            inline=False,
+        )
         await interaction.response.send_message(embed=embed, ephemeral=True)
 
 
