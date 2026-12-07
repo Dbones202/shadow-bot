@@ -66,6 +66,8 @@ FLAVOR_SECTIONS: dict[str, tuple[str, ...]] = {
         "forfeit_death",
         "reward_winner",
     ),
+    "nhie": ("mild", "spicy"),
+    "truthordare": ("truth", "dare", "spicy_truth", "spicy_dare"),
 }
 
 #: Placeholders filled at runtime for each ``(category, outcome)`` section.
@@ -86,6 +88,12 @@ SECTION_PLACEHOLDERS: dict[tuple[str, str], frozenset[str]] = {
     ("hungrygames", "forfeit_kill"): frozenset({"tribute", "killer", "victim"}),
     ("hungrygames", "forfeit_death"): frozenset({"tribute", "killer"}),
     ("hungrygames", "reward_winner"): frozenset({"winner", "pot", "game"}),
+    ("nhie", "mild"): frozenset(),
+    ("nhie", "spicy"): frozenset(),
+    ("truthordare", "truth"): frozenset({"user"}),
+    ("truthordare", "dare"): frozenset({"user"}),
+    ("truthordare", "spicy_truth"): frozenset({"user"}),
+    ("truthordare", "spicy_dare"): frozenset({"user"}),
 }
 
 #: The event-file library (M9): one file per category, holding every
@@ -158,9 +166,15 @@ def validate_flavor_line(category: str, outcome: str, raw_text: str) -> str:
     unknown = unknown_placeholders(text, known)
     if unknown:
         bad = ", ".join(f"`{{{name}}}`" for name in sorted(unknown))
-        allowed = ", ".join(f"`{{{name}}}`" for name in sorted(known))
+        if known:
+            allowed = ", ".join(f"`{{{name}}}`" for name in sorted(known))
+            raise NarrationError(
+                f"Unknown placeholder(s) for `{cat}.{out}`: {bad}. "
+                f"Available placeholders: {allowed}."
+            )
         raise NarrationError(
-            f"Unknown placeholder(s) for `{cat}.{out}`: {bad}. Available placeholders: {allowed}."
+            f"Unknown placeholder(s) for `{cat}.{out}`: {bad}. "
+            "This section does not use any placeholders."
         )
     return text
 
@@ -230,7 +244,7 @@ def parse(text: str) -> dict[tuple[str, str], list[str]]:
 def load(path: Path) -> dict[tuple[str, str], list[str]]:
     try:
         return parse(path.read_text(encoding="utf-8"))
-    except OSError as exc:
+    except (OSError, UnicodeDecodeError) as exc:
         raise NarrationError(f"Could not read {path}: {exc}") from exc
 
 
