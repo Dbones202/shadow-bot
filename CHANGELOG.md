@@ -5,6 +5,15 @@ All notable changes to Shadow Bot will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.18.0] - 2026-12-06
+
+### Added
+- **Party games — Never Have I Ever (`/nhie`) & Truth or Dare (`/truthordare`)**:
+  - Shipped bundled prompt packs (`data/narration/nhie.md` and `data/narration/truthordare.md`) with mild and spicy tiers, overlaid cleanly by optional `EVENTS_DIR` files and per-guild `/flavor` overrides (`nhie.mild`, `nhie.spicy`, `truthordare.truth`, `truthordare.dare`, `truthordare.spicy_truth`, `truthordare.spicy_dare`).
+  - `/nhie [rating]` posts interactive cards with live **I Have** / **Never** voting (toggle/switch supported) and **Next Prompt** buttons backed by a per-guild non-repeating prompt deck.
+  - `/truthordare [choice] [rating] [member]` supports direct picks or interactive **Truth / Dare / Random** picker buttons locked to the targeted player, plus **Done / Skip / New Turn** controls.
+  - Strict NSFW channel gating ensures `spicy` prompts can only run in age-restricted channels (including threads whose parent channel is NSFW). No database migration required.
+
 ## [0.17.0] - 2026-12-06
 
 ### Added

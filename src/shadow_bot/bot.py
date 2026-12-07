@@ -10,6 +10,7 @@ from discord.ext import commands
 from shadow_bot.config import Settings
 from shadow_bot.db.session import Database
 from shadow_bot.domain.narration import load_event_library
+from shadow_bot.domain.party_games import load_party_prompts
 from shadow_bot.logging_config import configure_logging
 
 LOGGER = logging.getLogger(__name__)
@@ -32,6 +33,7 @@ EXTENSIONS: tuple[str, ...] = (
     "shadow_bot.cogs.interest",
     "shadow_bot.cogs.permissions",
     "shadow_bot.cogs.roulette",
+    "shadow_bot.cogs.party_games",
 )
 
 
@@ -50,6 +52,7 @@ class EconomyBot(commands.Bot):
         #: only Donovan edits these files, and a restart is cheap enough that a
         #: reload command would be public-facing complexity nothing needs.
         self.narration_defaults = load_event_library(settings.events_dir)
+        self.party_defaults = load_party_prompts(settings.events_dir)
         #: One shared session for Radarr/Sonarr calls (M10), opened here rather
         #: than per-request so connections are pooled and TCP handshakes aren't
         #: repeated on every /request_movie. Created in setup_hook rather than

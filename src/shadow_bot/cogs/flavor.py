@@ -43,6 +43,8 @@ CATEGORY_CHOICES = [
     app_commands.Choice(name="steal", value="steal"),
     app_commands.Choice(name="slut", value="slut"),
     app_commands.Choice(name="hungrygames", value="hungrygames"),
+    app_commands.Choice(name="nhie", value="nhie"),
+    app_commands.Choice(name="truthordare", value="truthordare"),
 ]
 
 
@@ -201,6 +203,13 @@ class FlavorCog(commands.Cog):
 
     # --- Helpers -------------------------------------------------------------
 
+    def _default_line_count(self, category: str, outcome: str) -> int:
+        key = (category, outcome)
+        if key in self.bot.narration_defaults:
+            return len(self.bot.narration_defaults[key])
+        party_defaults = getattr(self.bot, "party_defaults", None) or {}
+        return len(party_defaults.get(key, []))
+
     def _build_overview_embed(self, counts: dict[tuple[str, str], int]) -> discord.Embed:
         embed = discord.Embed(
             title="Server narration overrides",
@@ -214,7 +223,7 @@ class FlavorCog(commands.Cog):
             lines: list[str] = []
             for outcome in outcomes:
                 custom = counts.get((category, outcome), 0)
-                default_count = len(self.bot.narration_defaults.get((category, outcome), []))
+                default_count = self._default_line_count(category, outcome)
                 if custom:
                     lines.append(
                         f"`{outcome}` — **{custom} custom** (overrides {default_count} default)"
@@ -244,7 +253,7 @@ class FlavorCog(commands.Cog):
         section_title = f"{category}.{outcome}" if outcome else category
         if not page_rows:
             if outcome:
-                default_count = len(self.bot.narration_defaults.get((category, outcome), []))
+                default_count = self._default_line_count(category, outcome)
                 description = (
                     f"No custom lines for `{section_title}`. "
                     f"Currently using **{default_count}** default line(s)."
@@ -524,6 +533,15 @@ class FlavorCog(commands.Cog):
             return
 
         known = sorted(SECTION_PLACEHOLDERS[(cat, out)])
+        if not known:
+            embed = discord.Embed(
+                title=f"Placeholders for {cat}.{out}",
+                description="This section uses plain text with no `{placeholders}`.",
+                color=discord.Color.blurple(),
+            )
+            await interaction.response.send_message(embed=embed, ephemeral=True)
+            return
+
         style = CurrencyStyle.from_settings(settings)
         sample_template = " · ".join(f"{{{name}}}" for name in known)
         sample_rendered = preview_flavor_line(

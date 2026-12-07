@@ -28,6 +28,7 @@ separate container over the private LAN.
 - `/activity set|enable|disable|list` — configure every number an activity uses
 - `/hungrygames start|join|status|cancel` — a paced elimination game with a shared pot
 - `/roulette <amount> <bet>` — European single-zero (`0`–`36`) roulette with color, parity, half, dozen, and straight-number bets, atomic row-locked wagers, and ledger entries
+- `/nhie [rating]` and `/truthordare [choice] [rating] [member]` — interactive Never Have I Ever (live voting + next prompt buttons) and Truth or Dare (picker & turn buttons) with shipped mild/spicy prompt packs, NSFW-channel gating for spicy prompts, and per-guild customization via `/flavor`
 - `/gameconfig show|set` — rename the game per server, set pacing, style, spoilers and card mode
 - A join button on the signup message, and a generated battle card each round
 - `/leaderboard` and `/gamestats` — nine statistics over every completed game
@@ -48,8 +49,7 @@ separate container over the private LAN.
 - Tested capability combining for members holding several administrative roles
 - Hardened `systemd` unit
 
-Additional party games (Never Have I Ever, Truth or Dare) and a web dashboard are next. See
-`ECONOMY_SPEC.md` for the economy foundation.
+A web dashboard is next. See `ECONOMY_SPEC.md` for the economy foundation.
 
 ### Command reference
 
@@ -87,6 +87,8 @@ Additional party games (Never Have I Ever, Truth or Dare) and a web dashboard ar
 | `/hungrygames status` | Anyone | Current game state, tributes, and pot. |
 | `/hungrygames cancel` | `manage_activities` | Cancels the game and refunds every entry fee. |
 | `/roulette <amount> <bet>` | Anyone | Spins a European single-zero wheel (`red`, `black`, `odd`, `even`, `1-18`, `19-36`, `1st12`, `2nd12`, `3rd12`, or `0`–`36`) using cash (`all`, `half`, `2.5k` supported). |
+| `/nhie [rating]` | Anyone | Posts a Never Have I Ever prompt (`mild`, `spicy` in NSFW channels only, or `any`) with live **I Have** / **Never** voting and **Next Prompt** buttons. |
+| `/truthordare [choice] [rating] [member]` | Anyone | Starts a Truth or Dare turn (`truth`, `dare`, `random`, or interactive buttons; `spicy` in NSFW channels only), optionally targeting another member. |
 | `/gameconfig show` | `manage_settings` | The server's game name, pacing, default style and spoiler chance. |
 | `/gameconfig set [name] [round_time] [signup] [default_style] [spoiler_percent] [battle_cards]` | `manage_settings` | Changes any of the above. Games already running keep their own pacing. |
 | `/leaderboard [stat]` | Anyone | Wins, kills, times killed, arena deaths, games played, win rate, winnings, average finish, best kill streak. |
