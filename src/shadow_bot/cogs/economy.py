@@ -9,11 +9,12 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
+from shadow_bot.cogs._permissions import resolve_capability
 from shadow_bot.db import economy
 from shadow_bot.db import history as history_db
 from shadow_bot.db.models import GuildSettings
 from shadow_bot.domain.amounts import AmountError, CurrencyStyle, format_money, parse_amount
-from shadow_bot.domain.authority import has_admin_permission, is_economy_admin
+from shadow_bot.domain.authority import Authority
 from shadow_bot.domain.banking import BankingError, spendable
 from shadow_bot.domain.history import (
     PAGE_SIZE,
@@ -22,6 +23,7 @@ from shadow_bot.domain.history import (
     compute_page,
     format_ledger_line,
 )
+from shadow_bot.domain.permissions import Capability
 
 if TYPE_CHECKING:
     from shadow_bot.bot import EconomyBot
@@ -80,6 +82,16 @@ class HistoryPagerView(discord.ui.View):
                 "Run `/history` yourself to browse transactions.", ephemeral=True
             )
             return False
+        if self._target_id != self._viewer_id:
+            standing, _grant = await resolve_capability(
+                self._cog.bot, interaction, Capability.VIEW_AUDIT
+            )
+            if standing is Authority.NONE:
+                await interaction.response.send_message(
+                    "You no longer have the **View audit information** capability.",
+                    ephemeral=True,
+                )
+                return False
         return True
 
     async def _turn(self, interaction: discord.Interaction, delta: int) -> None:
@@ -354,18 +366,17 @@ class EconomyCog(commands.Cog):
             await interaction.response.send_message("Bots do not hold accounts.", ephemeral=True)
             return
 
-        if target.id != interaction.user.id and not is_economy_admin(
-            interaction.user.id,
-            guild_owner_id=interaction.guild.owner_id if interaction.guild else None,
-            app_owner_ids=self.bot.settings.bot_owner_ids,
-            has_administrator=has_admin_permission(interaction.user),
-        ):
-            await interaction.response.send_message(
-                "You can only view your own transaction history. "
-                "Administrators can inspect other members.",
-                ephemeral=True,
+        if target.id != interaction.user.id:
+            standing, _grant = await resolve_capability(
+                self.bot, interaction, Capability.VIEW_AUDIT
             )
-            return
+            if standing is Authority.NONE:
+                await interaction.response.send_message(
+                    "You can only view your own transaction history. "
+                    "Holders of **View audit information** can inspect other members.",
+                    ephemeral=True,
+                )
+                return
 
         assert interaction.guild_id is not None
         style = CurrencyStyle.from_settings(settings)

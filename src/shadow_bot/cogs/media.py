@@ -23,15 +23,17 @@ import discord
 from discord import app_commands
 from discord.ext import commands, tasks
 
+from shadow_bot.cogs._permissions import resolve_capability
 from shadow_bot.db import media as media_db
 from shadow_bot.db.models import MediaRequest
-from shadow_bot.domain.authority import has_admin_permission, is_economy_admin
+from shadow_bot.domain.authority import Authority
 from shadow_bot.domain.media import (
     MediaCandidate,
     filter_hidden_root_folders,
     movie_is_downloaded,
     series_is_downloaded,
 )
+from shadow_bot.domain.permissions import Capability
 from shadow_bot.services.radarr import RadarrClient
 from shadow_bot.services.sonarr import SonarrClient
 
@@ -116,13 +118,13 @@ class MediaCog(commands.Cog):
         owner_id = self.bot.settings.media_owner_id
         return owner_id is not None and interaction.user.id == owner_id
 
-    def _is_admin(self, interaction: discord.Interaction) -> bool:
-        return self._is_owner(interaction) or is_economy_admin(
-            interaction.user.id,
-            guild_owner_id=interaction.guild.owner_id if interaction.guild else None,
-            app_owner_ids=self.bot.settings.bot_owner_ids,
-            has_administrator=has_admin_permission(interaction.user),
+    async def _can_configure_channel(self, interaction: discord.Interaction) -> bool:
+        if self._is_owner(interaction):
+            return True
+        standing, _grant = await resolve_capability(
+            self.bot, interaction, Capability.MANAGE_SETTINGS
         )
+        return standing is not Authority.NONE
 
     async def _guild_media_channel(self, guild_id: int) -> discord.abc.Messageable | None:
         async with self.bot.database.sessions() as session:
@@ -213,9 +215,10 @@ class MediaCog(commands.Cog):
     async def set_channel(
         self, interaction: discord.Interaction, channel: discord.TextChannel
     ) -> None:
-        if not self._is_admin(interaction):
+        if not await self._can_configure_channel(interaction):
             await interaction.response.send_message(
-                "You need Administrator permission to configure the media channel.",
+                "You need the **Manage settings** capability (or be the server/media owner) "
+                "to configure the media channel.",
                 ephemeral=True,
             )
             return
@@ -229,9 +232,10 @@ class MediaCog(commands.Cog):
 
     @channel_group.command(name="clear", description="Clear this server's media broadcast channel")
     async def clear_channel(self, interaction: discord.Interaction) -> None:
-        if not self._is_admin(interaction):
+        if not await self._can_configure_channel(interaction):
             await interaction.response.send_message(
-                "You need Administrator permission to configure the media channel.",
+                "You need the **Manage settings** capability (or be the server/media owner) "
+                "to configure the media channel.",
                 ephemeral=True,
             )
             return

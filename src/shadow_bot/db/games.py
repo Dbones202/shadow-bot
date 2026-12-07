@@ -131,6 +131,7 @@ async def create_game(
     outcome_winner: str | None = None,
     outcome_killed_by: str | None = None,
     outcome_killed_self: str | None = None,
+    seed_authority: str | None = None,
     now: datetime | None = None,
 ) -> Game:
     """Open signups.
@@ -188,6 +189,14 @@ async def create_game(
 
     if seeded_pot:
         actor = await find_account(session, guild_id, created_by)
+        seed_details: dict[str, object] = {
+            "amount": seeded_pot,
+            "reason": "hungrygames_seed",
+            "game_id": str(game.id),
+            "actor_user_id": str(created_by),
+        }
+        if seed_authority:
+            seed_details["authority"] = seed_authority
         session.add(
             _audit(
                 guild_id=guild_id,
@@ -195,12 +204,7 @@ async def create_game(
                 succeeded=True,
                 subject=None,
                 actor=actor,
-                details={
-                    "amount": seeded_pot,
-                    "reason": "hungrygames_seed",
-                    "game_id": str(game.id),
-                    "actor_user_id": str(created_by),
-                },
+                details=seed_details,
             )
         )
     return game

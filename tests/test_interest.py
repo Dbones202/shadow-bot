@@ -218,18 +218,18 @@ def _make_bot():
     )
 
 
-def test_interest_cog_registers_admin_group_and_subcommands() -> None:
+def test_interest_cog_registers_group_and_subcommands() -> None:
     cog = InterestCog(_make_bot())  # type: ignore[arg-type]
     (group,) = cog.get_app_commands()
     assert group.name == "interest"
-    assert group.default_permissions == discord.Permissions(administrator=True)
+    assert group.default_permissions is None
     assert {cmd.name for cmd in group.commands} == {"set", "enable", "disable", "show"}
 
 
 @pytest.mark.asyncio
-async def test_interest_set_rejects_non_admin_and_saves_for_admin() -> None:
+async def test_interest_set_rejects_unauthorized_and_saves_for_owner() -> None:
     cog = InterestCog(_make_bot())  # type: ignore[arg-type]
-    non_admin = SimpleNamespace(id=10, guild_permissions=SimpleNamespace(administrator=False))
+    non_admin = SimpleNamespace(id=10, roles=[])
     interaction = SimpleNamespace(
         user=non_admin,
         guild_id=1,
@@ -245,7 +245,7 @@ async def test_interest_set_rejects_non_admin_and_saves_for_admin() -> None:
         "00:00",
         True,
     )
-    assert "Administrator" in interaction.response.send_message.await_args.args[0]
+    assert "Manage settings" in interaction.response.send_message.await_args.args[0]
 
     admin = SimpleNamespace(id=1, guild_permissions=SimpleNamespace(administrator=True))
     admin_ix = SimpleNamespace(

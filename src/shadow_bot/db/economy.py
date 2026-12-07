@@ -68,7 +68,10 @@ async def get_or_create_account(
         EconomyAccount.user_id == user_id,
     )
     if lock:
-        stmt = stmt.with_for_update()
+        # FOR NO KEY UPDATE serializes all balance mutations and deletes while
+        # remaining compatible with FOR KEY SHARE locks taken by child-table
+        # foreign-key inserts (capability_usage, ledger_entries, audit_events).
+        stmt = stmt.with_for_update(key_share=True)
     account = (await session.execute(stmt)).scalar_one()
     return account
 
@@ -93,7 +96,7 @@ async def _lock_accounts(
                 EconomyAccount.user_id.in_(list(user_ids)),
             )
             .order_by(EconomyAccount.user_id)
-            .with_for_update()
+            .with_for_update(key_share=True)
         )
     ).scalars()
     return {account.user_id: account for account in rows}
@@ -367,3 +370,55 @@ async def remove_currency(
         )
     )
     return account, removed, uncollected
+
+
+async def reset_account(
+    session: AsyncSession,
+    guild_id: int,
+    *,
+    actor_id: int,
+    target_id: int,
+    authority: str = "guild_owner",
+) -> tuple[EconomyAccount, int, int]:
+    """Reset a member's cash and bank balances to zero, writing ledger & audit rows.
+
+    Returns ``(account, previous_cash, previous_bank)``.
+    """
+    account = await get_or_create_account(session, guild_id, target_id, lock=True)
+    actor = await find_account(session, guild_id, actor_id)
+    prev_cash, prev_bank = account.cash, account.bank
+    account.cash = 0
+    account.bank = 0
+
+    if prev_cash or prev_bank:
+        session.add(
+            _ledger(
+                guild_id=guild_id,
+                correlation_id=uuid.uuid4(),
+                subject=account,
+                category="admin_reset",
+                cash_delta=-prev_cash,
+                bank_delta=-prev_bank,
+                actor=actor or account,
+                # Leave attempted/applied NULL: abs(prev_cash) + abs(prev_bank)
+                # can exceed signed BIGINT when both wallets hold large values.
+                amount=None,
+                details={"previous_cash": prev_cash, "previous_bank": prev_bank},
+            )
+        )
+    session.add(
+        _audit(
+            guild_id=guild_id,
+            event_type="account_reset",
+            succeeded=True,
+            subject=account,
+            actor=actor,
+            details={
+                "previous_cash": prev_cash,
+                "previous_bank": prev_bank,
+                "actor_user_id": str(actor_id),
+                "authority": authority,
+            },
+        )
+    )
+    return account, prev_cash, prev_bank

@@ -1,28 +1,37 @@
-"""Administrative currency commands: `/economy add`, `/economy remove`, and `/economy audit`.
+"""Administrative currency commands: `/economy add|remove|reset|audit`.
 
-Creating and removing currency is the only way money enters or leaves a guild.
-Access is currently limited to the guild owner, the application owner, and
-members with Discord's Administrator permission — the delegated capability
-system in `domain.permissions` is a later milestone.
+Access is gated per subcommand by delegated role capabilities (`create_currency`,
+`remove_currency`, `reset_accounts`, `view_audit`). The guild owner and
+application owners always hold unlimited access; delegated role grants enforce
+optional per-action and local-calendar-day limits and audit rejected attempts.
 """
 
 from __future__ import annotations
 
 import logging
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
 import discord
 from discord import app_commands
 from discord.ext import commands
 
+from shadow_bot.cogs._permissions import resolve_capability
 from shadow_bot.db import economy
 from shadow_bot.db import history as history_db
+from shadow_bot.db import permissions as permissions_db
 from shadow_bot.db.models import GuildSettings
 from shadow_bot.domain.amounts import MAX_AMOUNT, AmountError, CurrencyStyle, format_money
 from shadow_bot.domain.amounts import parse_amount as parse
-from shadow_bot.domain.authority import Authority, authority_of, has_admin_permission
+from shadow_bot.domain.authority import Authority
 from shadow_bot.domain.banking import BankingError
 from shadow_bot.domain.history import PAGE_SIZE, PageWindow, compute_page, format_audit_line
+from shadow_bot.domain.permissions import (
+    CAPABILITY_LABELS,
+    Capability,
+    EffectiveGrant,
+    local_calendar_date,
+)
 
 if TYPE_CHECKING:
     from shadow_bot.bot import EconomyBot
@@ -38,6 +47,9 @@ AUDIT_EVENT_CHOICES = [
     app_commands.Choice(name="All events", value="all"),
     app_commands.Choice(name="Currency created", value="currency_created"),
     app_commands.Choice(name="Currency removed", value="currency_removed"),
+    app_commands.Choice(name="Account reset", value="account_reset"),
+    app_commands.Choice(name="Permission granted", value="permission_granted"),
+    app_commands.Choice(name="Permission revoked", value="permission_revoked"),
     app_commands.Choice(name="Bank interest paid", value="interest_paid"),
     app_commands.Choice(name="Game complete", value="game_complete"),
     app_commands.Choice(name="Game cancelled", value="game_cancelled"),
@@ -45,7 +57,7 @@ AUDIT_EVENT_CHOICES = [
 
 
 class AuditPagerView(discord.ui.View):
-    """Prev/Next pager for `/economy audit`, locked to the invoking admin."""
+    """Prev/Next pager for `/economy audit`, locked to the invoking viewer."""
 
     def __init__(
         self,
@@ -82,6 +94,14 @@ class AuditPagerView(discord.ui.View):
                 "Run `/economy audit` yourself to browse audit events.", ephemeral=True
             )
             return False
+        standing, _grant = await resolve_capability(
+            self._cog.bot, interaction, Capability.VIEW_AUDIT
+        )
+        if standing is Authority.NONE:
+            await interaction.response.send_message(
+                "You no longer have the **View audit information** capability.", ephemeral=True
+            )
+            return False
         return True
 
     async def _turn(self, interaction: discord.Interaction, delta: int) -> None:
@@ -116,32 +136,24 @@ class AdminEconomyCog(commands.Cog):
 
     group = app_commands.Group(
         name="economy",
-        description="Administrator tools for managing currency",
+        description="Tools for managing currency, resets, and audit logs",
         guild_only=True,
-        # Discord applies default_member_permissions to the whole group; it
-        # cannot differ per subcommand. Both subcommands here mint or destroy
-        # currency, so one setting covers them correctly.
-        default_permissions=discord.Permissions(administrator=True),
     )
 
     def __init__(self, bot: EconomyBot) -> None:
         self.bot = bot
 
     async def _authorise(
-        self, interaction: discord.Interaction
-    ) -> tuple[GuildSettings, Authority] | None:
-        """Check configuration and standing, replying if either fails."""
+        self, interaction: discord.Interaction, capability: Capability
+    ) -> tuple[GuildSettings, Authority, EffectiveGrant] | None:
+        """Check standing/capability and guild setup, replying if either fails."""
         assert interaction.guild_id is not None
 
-        standing = authority_of(
-            interaction.user.id,
-            guild_owner_id=interaction.guild.owner_id if interaction.guild else None,
-            app_owner_ids=self.bot.settings.bot_owner_ids,
-            has_administrator=has_admin_permission(interaction.user),
-        )
+        standing, grant = await resolve_capability(self.bot, interaction, capability)
         if standing is Authority.NONE:
             await interaction.response.send_message(
-                "You need Administrator permission to create or remove currency.",
+                f"You need the **{CAPABILITY_LABELS[capability]}** capability "
+                "(or be the server owner) for this command.",
                 ephemeral=True,
             )
             return None
@@ -153,7 +165,7 @@ class AdminEconomyCog(commands.Cog):
                 "This server has no economy yet. Run `/setup` first.", ephemeral=True
             )
             return None
-        return settings, standing
+        return settings, standing, grant
 
     @staticmethod
     def _reject_bot(member: discord.Member) -> str | None:
@@ -173,17 +185,15 @@ class AdminEconomyCog(commands.Cog):
         amount: str,
         destination: app_commands.Choice[str] | None = None,
     ) -> None:
-        authorised = await self._authorise(interaction)
+        authorised = await self._authorise(interaction, Capability.CREATE_CURRENCY)
         if authorised is None:
             return
-        settings, standing = authorised
+        settings, standing, grant = authorised
 
         if problem := self._reject_bot(member):
             await interaction.response.send_message(problem, ephemeral=True)
             return
 
-        # Creating currency has no balance to draw from, so the only ceiling is
-        # what the column can hold.
         try:
             value = parse(amount, available=MAX_AMOUNT, what="create")
         except AmountError as exc:
@@ -192,22 +202,54 @@ class AdminEconomyCog(commands.Cog):
 
         where = destination.value if destination else "cash"
         assert interaction.guild_id is not None
+        today = local_calendar_date(datetime.now(UTC), settings.timezone)
+        denied_reason: str | None = None
 
-        async with self.bot.database.sessions.begin() as session:
-            try:
-                account = await economy.grant_currency(
-                    session,
-                    interaction.guild_id,
-                    actor_id=interaction.user.id,
-                    target_id=member.id,
-                    amount=value,
-                    destination=where,
-                    authority=standing.value,
-                )
-            except BankingError as exc:
-                await interaction.response.send_message(str(exc), ephemeral=True)
-                return
-            cash, bank = account.cash, account.bank
+        try:
+            async with self.bot.database.sessions.begin() as session:
+                if standing is Authority.DELEGATED:
+                    limit_check = await permissions_db.consume_capability_usage(
+                        session,
+                        interaction.guild_id,
+                        user_id=interaction.user.id,
+                        capability=Capability.CREATE_CURRENCY,
+                        amount=value,
+                        grant=grant,
+                        usage_date=today,
+                    )
+                    if not limit_check.allowed:
+                        denied_reason = limit_check.reason or "Limit exceeded."
+                        await permissions_db.record_denied_audit(
+                            session,
+                            interaction.guild_id,
+                            event_type="currency_created",
+                            actor_id=interaction.user.id,
+                            target_id=member.id,
+                            capability=Capability.CREATE_CURRENCY,
+                            amount=value,
+                            reason=denied_reason,
+                            authority=standing.value,
+                            extra={"destination": where},
+                        )
+
+                if denied_reason is None:
+                    account = await economy.grant_currency(
+                        session,
+                        interaction.guild_id,
+                        actor_id=interaction.user.id,
+                        target_id=member.id,
+                        amount=value,
+                        destination=where,
+                        authority=standing.value,
+                    )
+                    cash, bank = account.cash, account.bank
+        except BankingError as exc:
+            await interaction.response.send_message(str(exc), ephemeral=True)
+            return
+
+        if denied_reason is not None:
+            await interaction.response.send_message(denied_reason, ephemeral=True)
+            return
 
         style = CurrencyStyle.from_settings(settings)
         embed = discord.Embed(
@@ -242,10 +284,10 @@ class AdminEconomyCog(commands.Cog):
         amount: str,
         source: app_commands.Choice[str] | None = None,
     ) -> None:
-        authorised = await self._authorise(interaction)
+        authorised = await self._authorise(interaction, Capability.REMOVE_CURRENCY)
         if authorised is None:
             return
-        settings, standing = authorised
+        settings, standing, grant = authorised
 
         if problem := self._reject_bot(member):
             await interaction.response.send_message(problem, ephemeral=True)
@@ -260,23 +302,55 @@ class AdminEconomyCog(commands.Cog):
         where = source.value if source else "cash"
         floor = settings.cash_floor if where == "cash" else settings.bank_floor
         assert interaction.guild_id is not None
+        today = local_calendar_date(datetime.now(UTC), settings.timezone)
+        denied_reason: str | None = None
 
-        async with self.bot.database.sessions.begin() as session:
-            try:
-                account, removed, uncollected = await economy.remove_currency(
-                    session,
-                    interaction.guild_id,
-                    actor_id=interaction.user.id,
-                    target_id=member.id,
-                    amount=value,
-                    source=where,
-                    floor=floor,
-                    authority=standing.value,
-                )
-            except BankingError as exc:
-                await interaction.response.send_message(str(exc), ephemeral=True)
-                return
-            cash, bank = account.cash, account.bank
+        try:
+            async with self.bot.database.sessions.begin() as session:
+                if standing is Authority.DELEGATED:
+                    limit_check = await permissions_db.consume_capability_usage(
+                        session,
+                        interaction.guild_id,
+                        user_id=interaction.user.id,
+                        capability=Capability.REMOVE_CURRENCY,
+                        amount=value,
+                        grant=grant,
+                        usage_date=today,
+                    )
+                    if not limit_check.allowed:
+                        denied_reason = limit_check.reason or "Limit exceeded."
+                        await permissions_db.record_denied_audit(
+                            session,
+                            interaction.guild_id,
+                            event_type="currency_removed",
+                            actor_id=interaction.user.id,
+                            target_id=member.id,
+                            capability=Capability.REMOVE_CURRENCY,
+                            amount=value,
+                            reason=denied_reason,
+                            authority=standing.value,
+                            extra={"source": where},
+                        )
+
+                if denied_reason is None:
+                    account, removed, uncollected = await economy.remove_currency(
+                        session,
+                        interaction.guild_id,
+                        actor_id=interaction.user.id,
+                        target_id=member.id,
+                        amount=value,
+                        source=where,
+                        floor=floor,
+                        authority=standing.value,
+                    )
+                    cash, bank = account.cash, account.bank
+        except BankingError as exc:
+            await interaction.response.send_message(str(exc), ephemeral=True)
+            return
+
+        if denied_reason is not None:
+            await interaction.response.send_message(denied_reason, ephemeral=True)
+            return
 
         style = CurrencyStyle.from_settings(settings)
         embed = discord.Embed(
@@ -286,8 +360,6 @@ class AdminEconomyCog(commands.Cog):
             color=discord.Color.orange() if uncollected else discord.Color.green(),
         )
         if uncollected:
-            # Say so explicitly. A silent partial removal looks like the command
-            # took a different amount than it was given.
             embed.add_field(
                 name="Could not remove",
                 value=f"{format_money(uncollected, style)} — the {where} floor "
@@ -306,6 +378,47 @@ class AdminEconomyCog(commands.Cog):
             removed,
             uncollected,
             where,
+            standing.value,
+        )
+
+    @group.command(name="reset", description="Reset a member's cash and bank balances to zero")
+    @app_commands.describe(member="Whose balances to reset to zero")
+    async def reset(self, interaction: discord.Interaction, member: discord.Member) -> None:
+        authorised = await self._authorise(interaction, Capability.RESET_ACCOUNTS)
+        if authorised is None:
+            return
+        settings, standing, _grant = authorised
+
+        if problem := self._reject_bot(member):
+            await interaction.response.send_message(problem, ephemeral=True)
+            return
+
+        assert interaction.guild_id is not None
+        async with self.bot.database.sessions.begin() as session:
+            _account, prev_cash, prev_bank = await economy.reset_account(
+                session,
+                interaction.guild_id,
+                actor_id=interaction.user.id,
+                target_id=member.id,
+                authority=standing.value,
+            )
+
+        style = CurrencyStyle.from_settings(settings)
+        embed = discord.Embed(
+            title="Account reset",
+            description=f"Reset {member.mention}'s balances to zero.",
+            color=discord.Color.orange(),
+        )
+        embed.add_field(name="Previous cash", value=format_money(prev_cash, style), inline=True)
+        embed.add_field(name="Previous bank", value=format_money(prev_bank, style), inline=True)
+        await interaction.response.send_message(embed=embed)
+        LOGGER.info(
+            "account_reset guild=%s actor=%s target=%s prev_cash=%s prev_bank=%s authority=%s",
+            interaction.guild_id,
+            interaction.user.id,
+            member.id,
+            prev_cash,
+            prev_bank,
             standing.value,
         )
 
@@ -379,10 +492,10 @@ class AdminEconomyCog(commands.Cog):
         event_type: app_commands.Choice[str] | None = None,
         page: app_commands.Range[int, 1] = 1,
     ) -> None:
-        authorised = await self._authorise(interaction)
+        authorised = await self._authorise(interaction, Capability.VIEW_AUDIT)
         if authorised is None:
             return
-        settings, _standing = authorised
+        settings, _standing, _grant = authorised
 
         if member is not None and (problem := self._reject_bot(member)):
             await interaction.response.send_message(problem, ephemeral=True)

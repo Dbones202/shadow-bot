@@ -16,11 +16,12 @@ import discord
 from discord import app_commands
 from discord.ext import commands, tasks
 
+from shadow_bot.cogs._permissions import resolve_capability
 from shadow_bot.db import economy
 from shadow_bot.db import interest as interest_db
 from shadow_bot.db.models import GuildSettings
 from shadow_bot.domain.amounts import CurrencyStyle, format_money
-from shadow_bot.domain.authority import has_admin_permission, is_economy_admin
+from shadow_bot.domain.authority import Authority
 from shadow_bot.domain.durations import relative_timestamp
 from shadow_bot.domain.interest import (
     WEEKDAYS,
@@ -34,6 +35,7 @@ from shadow_bot.domain.interest import (
     parse_local_time,
     weekday_name,
 )
+from shadow_bot.domain.permissions import Capability
 
 if TYPE_CHECKING:
     from shadow_bot.bot import EconomyBot
@@ -55,7 +57,6 @@ class InterestCog(commands.Cog):
         name="interest",
         description="Configure automated weekly bank interest",
         guild_only=True,
-        default_permissions=discord.Permissions(administrator=True),
     )
 
     def __init__(self, bot: EconomyBot) -> None:
@@ -71,14 +72,13 @@ class InterestCog(commands.Cog):
 
     async def _authorise(self, interaction: discord.Interaction) -> GuildSettings | None:
         assert interaction.guild_id is not None
-        if not is_economy_admin(
-            interaction.user.id,
-            guild_owner_id=interaction.guild.owner_id if interaction.guild else None,
-            app_owner_ids=self.bot.settings.bot_owner_ids,
-            has_administrator=has_admin_permission(interaction.user),
-        ):
+        standing, _grant = await resolve_capability(
+            self.bot, interaction, Capability.MANAGE_SETTINGS
+        )
+        if standing is Authority.NONE:
             await interaction.response.send_message(
-                "You need Administrator permission to configure bank interest.",
+                "You need the **Manage settings** capability (or be the server owner) "
+                "to configure bank interest.",
                 ephemeral=True,
             )
             return None
