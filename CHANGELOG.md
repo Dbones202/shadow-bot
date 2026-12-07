@@ -5,6 +5,15 @@ All notable changes to Shadow Bot will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.16.0] - 2026-12-06
+
+### Added
+- **Store item effects (`/store use` + effect dispatcher)**: Wires up the `effect_type` / `effect_data` columns on `store_items` (no database migration required):
+  - Supports cosmetic (`none`), `grant_role`, `remove_role`, and `announce` (channel announcement supporting `{user}`, `{name}`, `{item}` with `@everyone`/role pings disabled) items via `/store additem` and `/store edititem`.
+  - Optional `auto_use` flag triggers single-unit purchases automatically while safely retaining the item in inventory if Discord rejects the action.
+  - `/store use <item>` (with autocomplete over owned usable items) validates role state and permissions, atomically locks and consumes one inventory unit (`SELECT ... FOR UPDATE`), executes the Discord action, refunds the unit on Discord HTTP failure, and logs a `store_use` ledger entry visible in `/history category:store`.
+  - Privilege-escalation guards block `@everyone`, managed/bot roles, roles with Administrator/Manage Roles/Manage Server permissions, roles above the bot or delegated staff member, and capability-holding roles bound by delegated staff.
+
 ## [0.15.0] - 2026-12-06
 
 ### Added

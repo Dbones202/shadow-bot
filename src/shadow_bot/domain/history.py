@@ -32,7 +32,7 @@ CATEGORY_FILTERS: dict[str, tuple[str, ...]] = {
         "steal_fine",
     ),
     "games": ("game_entry", "game_refund", "game_prize"),
-    "store": ("store_purchase",),
+    "store": ("store_purchase", "store_use", "store_use_refund"),
     "admin": ("admin_grant", "admin_remove", "admin_reset"),
 }
 
@@ -220,6 +220,12 @@ def format_ledger_line(row: LedgerRow, style: CurrencyStyle) -> str:
         qty = _int_detail(row.details, "quantity") or 1
         item_desc = f"{qty}× {item_name}" if qty > 1 else item_name
         body = f"**Store** · {item_desc} · {format_signed_money(row.cash_delta, style)}"
+    elif cat == "store_use":
+        item_name = str(row.details.get("item_name") or "item")
+        body = f"**Used item** · {item_name}"
+    elif cat == "store_use_refund":
+        item_name = str(row.details.get("item_name") or "item")
+        body = f"**Item use refunded** · {item_name}"
     elif cat == "interest":
         net = row.bank_delta or row.cash_delta
         body = f"**Bank interest** · {format_signed_money(net, style)}"

@@ -39,8 +39,7 @@ separate container over the private LAN.
 - `/report_issue` — flag a problem with something already in Plex, credited back to the original
   requester when a title match is found
 - A `MEDIA_LOG_CHANNEL_ID` channel logs every media request and issue report as it happens (deduped if it is the same channel as the server's media channel)
-- `/store list|buy|additem|edititem|removeitem` and `/inventory` — a per-guild store, buyable
-  with the guild's currency, tracked in each member's inventory
+- `/store list|buy|use|additem|edititem|removeitem` and `/inventory` — a per-guild store supporting cosmetic items and active item effects (`grant_role`, `remove_role`, and channel `announce`, with optional `auto_use` on purchase)
 - Immediate economy-data deletion when a member leaves; game history anonymised, not erased
 - Per-role collection cooldown reset when a member loses that role
 - Balance changes are row-locked and every movement writes a ledger entry
@@ -48,8 +47,8 @@ separate container over the private LAN.
 - Tested capability combining for members holding several administrative roles
 - Hardened `systemd` unit
 
-Store item effects, additional games (Roulette, Never Have I Ever, Truth or Dare), and a web
-dashboard are next. See `ECONOMY_SPEC.md` for the economy foundation.
+Additional games (Roulette, Never Have I Ever, Truth or Dare) and a web dashboard are next. See
+`ECONOMY_SPEC.md` for the economy foundation.
 
 ### Command reference
 
@@ -105,11 +104,12 @@ dashboard are next. See `ECONOMY_SPEC.md` for the economy foundation.
 | `/media channel clear` | `manage_settings` / Media owner | Clears this server's media broadcast channel (download notices fall back to the request channel). |
 | `/media channel show` | Anyone | Shows this server's configured media broadcast channel. |
 | `/report_issue <title> <issue>` | On the media allowlist | Flags a problem with something already in the library (wrong audio language, a bad rip, missing subtitles). Logged to the media log channel; links back to the original requester when the title matches a past request. |
-| `/store list` | Anyone | Shows what's for sale, with price, stock, and description. |
-| `/store buy <item> [quantity]` | Anyone | Buys an item with cash. Cannot overdraft; blocked once stock runs out. |
-| `/store additem <name> <price> [description] [stock]` | `manage_settings` | Adds a new item. Leave `stock` unset for unlimited. |
-| `/store edititem <name> [price] [description] [stock] [unlimited_stock] [enabled]` | `manage_settings` | Changes any field on an existing item. |
-| `/store removeitem <name>` | `manage_settings` | Takes an item off sale. Disables rather than deletes — members who already own it keep it. |
+| `/store list` | Anyone | Shows what's for sale, with price, stock, description, and active effect summary. |
+| `/store buy <item> [quantity]` | Anyone | Buys an item with cash (auto-applies single-unit `auto_use` effects when configured). Cannot overdraft; blocked once stock runs out. |
+| `/store use <item>` | Anyone | Activates an owned item with an effect (`grant_role`, `remove_role`, or `announce`), consuming one unit from inventory. |
+| `/store additem <name> <price> [description] [stock] [effect] [role] [message] [auto_use]` | `manage_settings` | Adds a new store item, optionally attaching a role or channel announcement effect. |
+| `/store edititem <name> [price] [description] [stock] [unlimited_stock] [enabled] [effect] [role] [message] [auto_use]` | `manage_settings` | Changes any field or effect on an existing item. |
+| `/store removeitem <name>` | `manage_settings` | Takes an item off sale. Disables rather than deletes — members who already own it keep it and can still use it. |
 | `/inventory [member]` | Anyone | Shows what a member has bought from the store. Defaults to you. |
 
 Members cannot voluntarily go negative. Balance floors exist so **fines** and administrative
