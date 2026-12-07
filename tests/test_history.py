@@ -208,8 +208,8 @@ def test_format_ledger_line_income_games_store_admin_and_fallback() -> None:
     interest = format_ledger_line(_ledger("interest", bank_delta=50), STYLE)
     assert interest == f"{TS} — **Bank interest** · +🪙 50 coins"
 
-    future = format_ledger_line(_ledger("roulette_win", cash_delta=75), STYLE)
-    assert future == f"{TS} — **Roulette Win** · +🪙 75 coins"
+    future = format_ledger_line(_ledger("blackjack_win", cash_delta=75), STYLE)
+    assert future == f"{TS} — **Blackjack Win** · +🪙 75 coins"
 
 
 # --- Audit formatting --------------------------------------------------------

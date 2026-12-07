@@ -5,6 +5,14 @@ All notable changes to Shadow Bot will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.17.0] - 2026-12-06
+
+### Added
+- **Roulette (`/roulette`)**: European single-zero (`0`–`36`) roulette game using each server's configured currency:
+  - Supports color (`red`, `black`, `green`), parity (`odd`, `even`), half (`1-18`/`low`, `19-36`/`high`), dozen (`1st12`, `2nd12`, `3rd12`), and straight-number (`0`–`36`) bets with autocomplete and exact 1:1 / 2:1 / 35:1 payouts.
+  - Uses `random.SystemRandom` with deterministic roll injection for testing, parses `all`/`half`/`2.5k` amounts inside the row-locked account transaction to prevent concurrent overdraft races, and guards against `BIGINT` payout overflows.
+  - Writes `roulette_win` and `roulette_loss` ledger entries visible under `/history category:games`. No database migration required.
+
 ## [0.16.0] - 2026-12-06
 
 ### Added
