@@ -31,7 +31,7 @@ CATEGORY_FILTERS: dict[str, tuple[str, ...]] = {
         "steal_loss",
         "steal_fine",
     ),
-    "games": ("game_entry", "game_refund", "game_prize"),
+    "games": ("game_entry", "game_refund", "game_prize", "roulette_win", "roulette_loss"),
     "store": ("store_purchase", "store_use", "store_use_refund"),
     "admin": ("admin_grant", "admin_remove", "admin_reset"),
 }
@@ -215,6 +215,22 @@ def format_ledger_line(row: LedgerRow, style: CurrencyStyle) -> str:
         place = row.details.get("place")
         place_text = f" (#{place})" if place else ""
         body = f"**Game prize**{place_text} · {format_signed_money(row.cash_delta, style)}"
+    elif cat == "roulette_win":
+        bet_label = str(row.details.get("bet") or "bet")
+        pocket = row.details.get("pocket")
+        pocket_text = f" → {pocket}" if pocket is not None else ""
+        body = (
+            f"**Roulette win** ({bet_label}{pocket_text}) · "
+            f"{format_signed_money(row.cash_delta, style)}"
+        )
+    elif cat == "roulette_loss":
+        bet_label = str(row.details.get("bet") or "bet")
+        pocket = row.details.get("pocket")
+        pocket_text = f" → {pocket}" if pocket is not None else ""
+        body = (
+            f"**Roulette loss** ({bet_label}{pocket_text}) · "
+            f"{format_signed_money(row.cash_delta, style)}"
+        )
     elif cat == "store_purchase":
         item_name = str(row.details.get("item_name") or "item")
         qty = _int_detail(row.details, "quantity") or 1
