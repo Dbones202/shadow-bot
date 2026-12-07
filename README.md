@@ -19,7 +19,8 @@ separate container over the private LAN.
 - `/deposit` and `/withdraw` — move money between cash and bank
 - `/pay` — send cash to another member
 - `/history` — paginated, filterable transaction ledger for your own account (or any member for admins)
-- `/economy add`, `/economy remove`, and `/economy audit` — admin currency creation/removal and audit log viewer
+- `/economy add`, `/economy remove`, `/economy reset`, and `/economy audit` — capability-gated currency creation/removal (with optional per-action and local-calendar-day limits), balance resets, and audit log viewer
+- `/permissions grant|revoke|list|check` — delegated role capability management per `ECONOMY_SPEC.md`; guild owners cannot be locked out, and Discord's Administrator permission no longer grants economy access on its own
 - `/income add|remove|list` — attach a payout and cooldown to a Discord role
 - `/collect` — members collect every income role they hold that is ready
 - `/interest set|enable|disable|show` — automated weekly bank interest on positive bank balances, scheduled in each server's configured timezone with restart-safe idempotency
@@ -47,64 +48,68 @@ separate container over the private LAN.
 - Tested capability combining for members holding several administrative roles
 - Hardened `systemd` unit
 
-Delegated permissions, store item effects, additional games (Roulette, Never Have I Ever, Truth
-or Dare), and a web dashboard are next. The schema already supports delegated permissions — see
-`ECONOMY_SPEC.md`.
+Store item effects, additional games (Roulette, Never Have I Ever, Truth or Dare), and a web
+dashboard are next. See `ECONOMY_SPEC.md` for the economy foundation.
 
 ### Command reference
 
 | Command | Who | What it does |
 |---|---|---|
-| `/setup` | Administrator | Opens the configuration wizard. Must be run before anything else — accounts have a foreign key to guild settings. |
+| `/setup` | `manage_settings` (or Server owner) | Opens the configuration wizard. Must be run before anything else — accounts have a foreign key to guild settings. |
 | `/settings` | Anyone | Shows currency, timezone, balance floors, media channel, and whether the economy is enabled. |
 | `/balance [member]` | Anyone | Cash, bank, and total. Defaults to you. |
 | `/deposit <amount>` | Anyone | Cash into bank. Accepts `all`, `half`, `2.5k`, `1,000`. |
 | `/withdraw <amount>` | Anyone | Bank into cash. Same amount formats. |
 | `/pay <member> <amount>` | Anyone | Sends cash. Cannot overdraft, cannot target bots or yourself. |
-| `/history [member] [category] [page]` | Anyone (own) / Administrator (any member) | Paginated transaction history with optional category filtering (`banking`, `income`, `activities`, `games`, `store`, `admin`). |
-| `/economy add <member> <amount> [cash\|bank]` | Administrator | Creates currency. The only way money enters an economy. Writes a ledger entry and an audit event. |
-| `/economy remove <member> <amount> [cash\|bank]` | Administrator | Removes currency, stopping at the configured floor and reporting any shortfall. |
-| `/economy audit [member] [event_type] [page]` | Administrator | Paginated server audit log (`currency_created`, `currency_removed`, `interest_paid`, `game_complete`, `game_cancelled`). |
-| `/interest set <rate> <weekday> [time] [enabled]` | Administrator | Configures weekly bank interest (`2.5%` or `0.025`), weekday, and local time in the server's timezone. |
-| `/interest enable\|disable` | Administrator | Turns automated bank interest on or off without losing the schedule. |
-| `/interest show` | Administrator | Displays current interest settings, next payout countdown, live balance estimate, and recent runs. |
-| `/income add <role> <payout> <cooldown>` | Administrator | Attaches income to a role. Cooldowns accept `30m`, `12h`, `1d`, `1d12h`. Re-running updates the rule. |
-| `/income remove <role>` | Administrator | Stops a role paying and clears its cooldowns. |
-| `/income list` | Administrator | Every earning role, its payout and cadence. |
+| `/history [member] [category] [page]` | Anyone (own) / `view_audit` (any member) | Paginated transaction history with optional category filtering (`banking`, `income`, `activities`, `games`, `store`, `admin`). |
+| `/economy add <member> <amount> [cash\|bank]` | `create_currency` | Creates currency. Enforces delegated per-action and local-calendar-day limits; rejected over-limit attempts are audited. |
+| `/economy remove <member> <amount> [cash\|bank]` | `remove_currency` | Removes currency, stopping at the configured floor and enforcing delegated per-action/daily limits. |
+| `/economy reset <member>` | `reset_accounts` | Resets a member's cash and bank balances to zero, writing a ledger entry and `account_reset` audit event. |
+| `/economy audit [member] [event_type] [page]` | `view_audit` | Paginated server audit log (`currency_created`, `currency_removed`, `account_reset`, `permission_granted`, `permission_revoked`, `interest_paid`, `game_complete`, `game_cancelled`). |
+| `/permissions grant <role> <capability> [per_action_limit] [daily_limit]` | `manage_permissions` | Grants or updates an economy capability for a Discord role (rejects `@everyone`; optional limits for currency creation/removal). |
+| `/permissions revoke <role> <capability>` | `manage_permissions` | Revokes an economy capability from a Discord role and audits the change. |
+| `/permissions list [role]` | `manage_permissions` | Lists delegated capabilities configured for this server (optionally filtered to one role). |
+| `/permissions check [member]` | Anyone (own) / `manage_permissions` (any member) | Shows effective combined capabilities and today's daily limit usage. |
+| `/interest set <rate> <weekday> [time] [enabled]` | `manage_settings` | Configures weekly bank interest (`2.5%` or `0.025`), weekday, and local time in the server's timezone. |
+| `/interest enable\|disable` | `manage_settings` | Turns automated bank interest on or off without losing the schedule. |
+| `/interest show` | `manage_settings` | Displays current interest settings, next payout countdown, live balance estimate, and recent runs. |
+| `/income add <role> <payout> <cooldown>` | `manage_role_income` | Attaches income to a role. Cooldowns accept `30m`, `12h`, `1d`, `1d12h`. Re-running updates the rule. |
+| `/income remove <role>` | `manage_role_income` | Stops a role paying and clears its cooldowns. |
+| `/income list` | `manage_role_income` | Every earning role, its payout and cadence. |
 | `/collect` | Anyone | Collects every ready income role at once, and shows when the rest return. |
-| `/activity set <activity> <cooldown> <chance> <reward_min> <reward_max> <fine_min> <fine_max>` | Administrator | Configures an activity. Nothing is hardcoded. |
-| `/activity enable\|disable <activity>` | Administrator | Turns one on or off. |
-| `/activity list` | Administrator | Every activity and how it is configured. |
+| `/activity set <activity> <cooldown> <chance> <reward_min> <reward_max> <fine_min> <fine_max>` | `manage_activities` | Configures an activity. Nothing is hardcoded. |
+| `/activity enable\|disable <activity>` | `manage_activities` | Turns one on or off. |
+| `/activity list` | `manage_activities` | Every activity and how it is configured. |
 | `/work`, `/crime`, `/slut` | Anyone | Attempt active income. Success pays from the reward range; failure is fined from the fine range. |
 | `/steal <member>` | Anyone | Takes cash from another member, capped at what they actually hold. |
-| `/hungrygames start [entry_fee] [signup] [seed] [min_players] [style] [round_time]` | Economy admin | Opens signups in the current channel. Every option defaults to the server setting, so bare `/hungrygames start` works. |
+| `/hungrygames start [entry_fee] [signup] [seed] [min_players] [style] [round_time]` | `manage_activities` (+ `create_currency` if `seed > 0`) | Opens signups in the current channel. Every option defaults to the server setting, so bare `/hungrygames start` works. |
 | `/hungrygames join` | Anyone | Enters as a tribute, paying the entry fee from cash. The signup message also carries an **Enter the arena** button that does the same thing. |
 | `/hungrygames status` | Anyone | Current game state, tributes, and pot. |
-| `/hungrygames cancel` | Economy admin | Cancels the game and refunds every entry fee. |
-| `/gameconfig show` | Administrator | The server's game name, pacing, default style and spoiler chance. |
-| `/gameconfig set [name] [round_time] [signup] [default_style] [spoiler_percent] [battle_cards]` | Administrator | Changes any of the above. Games already running keep their own pacing. |
+| `/hungrygames cancel` | `manage_activities` | Cancels the game and refunds every entry fee. |
+| `/gameconfig show` | `manage_settings` | The server's game name, pacing, default style and spoiler chance. |
+| `/gameconfig set [name] [round_time] [signup] [default_style] [spoiler_percent] [battle_cards]` | `manage_settings` | Changes any of the above. Games already running keep their own pacing. |
 | `/leaderboard [stat]` | Anyone | Wins, kills, times killed, arena deaths, games played, win rate, winnings, average finish, best kill streak. |
 | `/gamestats [member]` | Anyone | One member's full record. Defaults to you. |
-| `/flavor add <category> <outcome> <text>` | Administrator | Adds a custom per-server narration line with placeholder validation and a live preview. |
-| `/flavor list [category] [outcome] [page]` | Administrator | Overview of custom vs default line counts per section, or paginated custom lines for one section. |
-| `/flavor remove <line>` | Administrator | Removes one custom narration line by autocomplete or short ID prefix. |
-| `/flavor reset <category> <outcome>` | Administrator | Clears all custom lines for a section so the server uses the default library again. |
-| `/flavor placeholders <category> <outcome>` | Administrator | Lists valid `{placeholders}` and sample rendered values for a section. |
+| `/flavor add <category> <outcome> <text>` | `manage_settings` | Adds a custom per-server narration line with placeholder validation and a live preview. |
+| `/flavor list [category] [outcome] [page]` | `manage_settings` | Overview of custom vs default line counts per section, or paginated custom lines for one section. |
+| `/flavor remove <line>` | `manage_settings` | Removes one custom narration line by autocomplete or short ID prefix. |
+| `/flavor reset <category> <outcome>` | `manage_settings` | Clears all custom lines for a section so the server uses the default library again. |
+| `/flavor placeholders <category> <outcome>` | `manage_settings` | Lists valid `{placeholders}` and sample rendered values for a section. |
 | `/ping` | Anyone | Connectivity check. |
 | `/request_movie <title>` | On the media allowlist | Searches Radarr, shows up to 5 results with poster, title(year), and an IMDb link; a button adds the pick. |
 | `/request_tv <title>` | On the media allowlist | Same, against Sonarr. Requests the whole series — every season monitored and searched. |
 | `/media allow <member>` | The media owner | Grants a member access to `/request_movie` and `/request_tv`, in every server. |
 | `/media revoke <member>` | The media owner | Removes that access. |
 | `/media list` | The media owner | Everyone currently allowed to request media. |
-| `/media channel set <channel>` | Economy admin / Media owner | Sets this server's media broadcast channel for requests, issue reports, and download notifications. |
-| `/media channel clear` | Economy admin / Media owner | Clears this server's media broadcast channel (download notices fall back to the request channel). |
+| `/media channel set <channel>` | `manage_settings` / Media owner | Sets this server's media broadcast channel for requests, issue reports, and download notifications. |
+| `/media channel clear` | `manage_settings` / Media owner | Clears this server's media broadcast channel (download notices fall back to the request channel). |
 | `/media channel show` | Anyone | Shows this server's configured media broadcast channel. |
 | `/report_issue <title> <issue>` | On the media allowlist | Flags a problem with something already in the library (wrong audio language, a bad rip, missing subtitles). Logged to the media log channel; links back to the original requester when the title matches a past request. |
 | `/store list` | Anyone | Shows what's for sale, with price, stock, and description. |
 | `/store buy <item> [quantity]` | Anyone | Buys an item with cash. Cannot overdraft; blocked once stock runs out. |
-| `/store additem <name> <price> [description] [stock]` | Economy admin | Adds a new item. Leave `stock` unset for unlimited. |
-| `/store edititem <name> [price] [description] [stock] [unlimited_stock] [enabled]` | Economy admin | Changes any field on an existing item. |
-| `/store removeitem <name>` | Economy admin | Takes an item off sale. Disables rather than deletes — members who already own it keep it. |
+| `/store additem <name> <price> [description] [stock]` | `manage_settings` | Adds a new item. Leave `stock` unset for unlimited. |
+| `/store edititem <name> [price] [description] [stock] [unlimited_stock] [enabled]` | `manage_settings` | Changes any field on an existing item. |
+| `/store removeitem <name>` | `manage_settings` | Takes an item off sale. Disables rather than deletes — members who already own it keep it. |
 | `/inventory [member]` | Anyone | Shows what a member has bought from the store. Defaults to you. |
 
 Members cannot voluntarily go negative. Balance floors exist so **fines** and administrative
@@ -263,7 +268,8 @@ the server's configured media broadcast channel (`/media channel set`), or back 
 request was made in when none is set — not a DM, so the requester does not have to remember which
 show they asked for weeks ago.
 
-**Per-server media channel & global logging.** Administrators (or `MEDIA_OWNER_ID`) can set a
+**Per-server media channel & global logging.** Holders of `manage_settings` (or the server owner /
+`MEDIA_OWNER_ID`) can set a
 dedicated per-server channel with `/media channel set <channel>` (also shown in `/settings`). When
 set, request confirmations, `/report_issue` alerts, and download completion notices all post there.
 When `MEDIA_LOG_CHANNEL_ID` is also set in `bot.env`, every `/request_movie`, `/request_tv`, and
@@ -342,43 +348,16 @@ round line as `↳ *forfeit*`:
 The bot posts these and does not enforce them. That keeps the whole feature editable per guild
 with no extra schema, and it composes with the currency payout rather than replacing it.
 
-### Who sees which commands
+### Permissions and who sees which commands
 
-Administrative commands declare `default_member_permissions = Administrator`, so Discord only
-shows them to administrators. Everything else is visible to every member.
+Economy administration uses explicit **delegated role capabilities** (`ECONOMY_SPEC.md`) instead of Discord's general Administrator permission:
 
-| Visible to administrators | Visible to everyone |
-|---|---|
-| `/setup`, `/economy add`, `/economy remove`, `/economy audit`, `/income add`, `/income remove`, `/income list`, `/interest set`, `/interest enable`, `/interest disable`, `/interest show`, `/activity set`, `/activity enable`, `/activity disable`, `/activity list`, `/flavor add`, `/flavor list`, `/flavor remove`, `/flavor reset`, `/flavor placeholders` | `/settings`, `/balance`, `/deposit`, `/withdraw`, `/pay`, `/history`, `/collect`, `/work`, `/crime`, `/steal`, `/slut`, `/hungrygames`, `/ping`, `/store`, `/inventory` |
+* **Root authority:** The **server owner** always has unlimited access to every capability and cannot be locked out. Application owners (`BOT_OWNER_IDS`) also retain emergency cross-guild support access.
+* **Delegation:** Grant capabilities to Discord roles with `/permissions grant <role> <capability> [per_action_limit] [daily_limit]`. Multiple roles held by the same member combine using the most permissive limit on each axis independently (unlimited beats finite).
+* **Numeric limits & auditing:** `create_currency` (covering `/economy add` and `/hungrygames start seed:...`) and `remove_currency` (`/economy remove`) enforce optional per-action and local-calendar-day caps in the server's timezone with PostgreSQL row locks (`SELECT ... FOR UPDATE`). Over-limit attempts are rejected and written to `audit_events` (`succeeded = false`).
+* **Command visibility:** Slash commands do **not** declare `default_member_permissions = Administrator`, so delegated non-admin roles can see and run the commands they have been granted without extra Discord Integration overrides. Every administrative command checks the exact required capability in code and replies ephemerally if the caller lacks it. Server owners can still narrow slash command visibility per role in Server Settings → Integrations if desired.
 
-Two things to know about this:
-
-* **Discord applies the permission to a whole command group**, never per subcommand. `/income list`
-  is therefore administrator-only because it shares a group with `add` and `remove`. Members see
-  their own earning roles and cooldowns through `/collect`.
-* **Visibility is not authorisation.** `default_member_permissions` only decides what Discord
-  displays; server administrators can override it per role under Server Settings → Integrations.
-  Every administrative command independently re-checks authority in code, so overriding visibility
-  does not grant the ability to run anything.
-
-Currency creation, removal, and role income configuration accept the guild owner, the application
-owner, and — as an interim measure until capability grants exist — anyone with Discord's
-Administrator permission. See the deviation note in `ECONOMY_SPEC.md`.
-
-`/request_movie`, `/request_tv`, `/report_issue`, and `/media` are visible to everyone for the
-same reason `/hungrygames` is: Discord's permission system has no concept of "one specific user
-id", so `MEDIA_OWNER_ID` and the media allowlist are checked in code instead. Running one
-without permission gets a plain refusal, not a hidden command.
-
-`/store` is visible to everyone for the same reason `/hungrygames` is — `list` and `buy` need
-to stay visible to members, so `additem`/`edititem`/`removeitem` check economy admin authority
-in code instead of hiding the whole group.
-
-**If members cannot see commands they should**, check `@everyone` has **Use Application Commands**
-in Server Settings → Roles, and that no channel overwrite denies it. That permission is enforced by
-Discord before any of this applies.
-Discord's Administrator permission grants no economy authority — per `ECONOMY_SPEC.md`,
-delegation happens through capability grants, which are a later milestone.
+**If members cannot see commands they should**, check `@everyone` has **Use Application Commands** in Server Settings → Roles, and that no channel overwrite denies it. That permission is enforced by Discord before any of this applies.
 
 ## 1. Create the Discord application
 

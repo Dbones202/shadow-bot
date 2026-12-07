@@ -14,10 +14,12 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
+from shadow_bot.cogs._permissions import resolve_capability
 from shadow_bot.db.economy import get_settings
 from shadow_bot.db.models import GuildSettings
 from shadow_bot.domain.amounts import CurrencyStyle, format_money
-from shadow_bot.domain.authority import has_admin_permission, is_economy_admin
+from shadow_bot.domain.authority import Authority
+from shadow_bot.domain.permissions import Capability
 from shadow_bot.domain.validation import (
     SettingError,
     validate_currency_name,
@@ -72,6 +74,16 @@ class SetupModal(discord.ui.Modal, title="Economy setup"):
         self.timezone.default = _value(source, "timezone")
 
     async def on_submit(self, interaction: discord.Interaction) -> None:
+        standing, _grant = await resolve_capability(
+            self.cog.bot, interaction, Capability.MANAGE_SETTINGS
+        )
+        if standing is Authority.NONE:
+            await interaction.response.send_message(
+                "You no longer have the **Manage settings** capability required to save setup.",
+                ephemeral=True,
+            )
+            return
+
         # Validate everything before reporting, so the owner sees every problem
         # at once rather than rediscovering the form one field at a time.
         errors: list[str] = []
@@ -146,18 +158,14 @@ class EconomySetupCog(commands.Cog):
 
     @app_commands.command(name="setup", description="Configure this server's economy")
     @app_commands.guild_only()
-    # Visible to administrators by default. This controls who Discord *shows*
-    # the command to; the is_economy_admin check below is the actual gate.
-    @app_commands.default_permissions(administrator=True)
     async def setup_command(self, interaction: discord.Interaction) -> None:
-        if not is_economy_admin(
-            interaction.user.id,
-            guild_owner_id=interaction.guild.owner_id if interaction.guild else None,
-            app_owner_ids=self.bot.settings.bot_owner_ids,
-            has_administrator=has_admin_permission(interaction.user),
-        ):
+        standing, _grant = await resolve_capability(
+            self.bot, interaction, Capability.MANAGE_SETTINGS
+        )
+        if standing is Authority.NONE:
             await interaction.response.send_message(
-                "You need Administrator permission to configure the economy.",
+                "You need the **Manage settings** capability (or be the server owner) "
+                "to configure the economy.",
                 ephemeral=True,
             )
             return

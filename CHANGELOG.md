@@ -5,6 +5,21 @@ All notable changes to Shadow Bot will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.15.0] - 2026-12-06
+
+### Added
+- **Delegated role capabilities (`/permissions`)**: Full implementation of `ECONOMY_SPEC.md` role-based delegation, retiring the interim `Authority.GUILD_ADMIN` seam:
+  - `/permissions grant <role> <capability> [per_action_limit] [daily_limit]`, `/permissions revoke <role> <capability>`, `/permissions list [role]`, and `/permissions check [member]` manage the 8 capabilities (`manage_settings`, `manage_permissions`, `manage_role_income`, `manage_activities`, `create_currency`, `remove_currency`, `reset_accounts`, `view_audit`).
+  - Rejects `@everyone` grants and numeric limits on non-currency capabilities; combines multiple roles using the most permissive limit on each axis independently.
+  - Enforces per-action and local-calendar-day limits (in each server's IANA timezone) atomically via `SELECT ... FOR UPDATE` on `capability_usage`, and audits rejected over-limit attempts (`succeeded=False`).
+  - `/economy reset <member>` resets a member's cash and bank balances to zero (gated by `reset_accounts`, writing an `admin_reset` ledger entry and `account_reset` audit event).
+  - `/hungrygames start` now enforces `create_currency` (and its per-action/daily limits) whenever a non-zero pot `seed` is provided.
+  - `/economy audit` now supports filtering and rendering `account_reset`, `permission_granted`, `permission_revoked`, and denied currency creation/removal attempts.
+  - No database migration required — uses the `economy_role_permissions` and `capability_usage` tables introduced in `0001_initial_economy`.
+
+### Changed
+- **Retired `Authority.GUILD_ADMIN`**: Discord's general Administrator permission no longer grants economy authority on its own. Guild owners always retain unlimited access and cannot be locked out; staff access is granted explicitly to roles via `/permissions grant`. Removed `default_permissions=discord.Permissions(administrator=True)` from administrative command groups so delegated non-admin roles can see and run their granted commands directly.
+
 ## [0.14.0] - 2026-12-06
 
 ### Added

@@ -18,17 +18,19 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
+from shadow_bot.cogs._permissions import resolve_capability
 from shadow_bot.db import economy, income
 from shadow_bot.db.models import GuildSettings
 from shadow_bot.domain.amounts import MAX_AMOUNT, AmountError, CurrencyStyle, format_money
 from shadow_bot.domain.amounts import parse_amount as parse
-from shadow_bot.domain.authority import has_admin_permission, is_economy_admin
+from shadow_bot.domain.authority import Authority
 from shadow_bot.domain.durations import (
     DurationError,
     format_duration,
     parse_duration,
     relative_timestamp,
 )
+from shadow_bot.domain.permissions import Capability
 
 if TYPE_CHECKING:
     from shadow_bot.bot import EconomyBot
@@ -41,11 +43,8 @@ NOT_CONFIGURED = "This server has no economy yet. The server owner can create on
 class IncomeCog(commands.Cog):
     group = app_commands.Group(
         name="income",
-        description="Administrator tools for role-based income",
+        description="Configure role-based income",
         guild_only=True,
-        # Group-wide, so `list` is administrator-visible too. Members see their
-        # own earning roles and cooldowns through /collect, which is open to all.
-        default_permissions=discord.Permissions(administrator=True),
     )
 
     def __init__(self, bot: EconomyBot) -> None:
@@ -59,13 +58,11 @@ class IncomeCog(commands.Cog):
             await interaction.response.send_message(NOT_CONFIGURED, ephemeral=True)
         return settings
 
-    def _is_admin(self, interaction: discord.Interaction) -> bool:
-        return is_economy_admin(
-            interaction.user.id,
-            guild_owner_id=interaction.guild.owner_id if interaction.guild else None,
-            app_owner_ids=self.bot.settings.bot_owner_ids,
-            has_administrator=has_admin_permission(interaction.user),
+    async def _can_manage(self, interaction: discord.Interaction) -> bool:
+        standing, _grant = await resolve_capability(
+            self.bot, interaction, Capability.MANAGE_ROLE_INCOME
         )
+        return standing is not Authority.NONE
 
     # --- Owner configuration --------------------------------------------------
 
@@ -82,9 +79,11 @@ class IncomeCog(commands.Cog):
         payout: str,
         cooldown: str,
     ) -> None:
-        if not self._is_admin(interaction):
+        if not await self._can_manage(interaction):
             await interaction.response.send_message(
-                "You need Administrator permission to configure role income.", ephemeral=True
+                "You need the **Manage role income** capability (or be the server owner) "
+                "to configure role income.",
+                ephemeral=True,
             )
             return
         settings = await self._settings(interaction)
@@ -150,9 +149,11 @@ class IncomeCog(commands.Cog):
     @group.command(name="remove", description="Remove a role's income")
     @app_commands.describe(role="The role to stop paying")
     async def remove(self, interaction: discord.Interaction, role: discord.Role) -> None:
-        if not self._is_admin(interaction):
+        if not await self._can_manage(interaction):
             await interaction.response.send_message(
-                "You need Administrator permission to configure role income.", ephemeral=True
+                "You need the **Manage role income** capability (or be the server owner) "
+                "to configure role income.",
+                ephemeral=True,
             )
             return
 

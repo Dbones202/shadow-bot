@@ -30,6 +30,7 @@ EXTENSIONS: tuple[str, ...] = (
     "shadow_bot.cogs.store",
     "shadow_bot.cogs.flavor",
     "shadow_bot.cogs.interest",
+    "shadow_bot.cogs.permissions",
 )
 
 

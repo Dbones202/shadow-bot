@@ -15,11 +15,12 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
+from shadow_bot.cogs._permissions import resolve_capability
 from shadow_bot.db import economy
 from shadow_bot.db import narration as narration_db
 from shadow_bot.db.models import FlavorText, GuildSettings
 from shadow_bot.domain.amounts import CurrencyStyle
-from shadow_bot.domain.authority import has_admin_permission, is_economy_admin
+from shadow_bot.domain.authority import Authority
 from shadow_bot.domain.history import PAGE_SIZE, PageWindow, compute_page
 from shadow_bot.domain.narration import (
     FLAVOR_SECTIONS,
@@ -29,6 +30,7 @@ from shadow_bot.domain.narration import (
     validate_flavor_line,
     validate_flavor_section,
 )
+from shadow_bot.domain.permissions import Capability
 
 if TYPE_CHECKING:
     from shadow_bot.bot import EconomyBot
@@ -76,6 +78,14 @@ class FlavorListPagerView(discord.ui.View):
                 "Run `/flavor list` yourself to browse narration lines.", ephemeral=True
             )
             return False
+        standing, _grant = await resolve_capability(
+            self._cog.bot, interaction, Capability.MANAGE_SETTINGS
+        )
+        if standing is Authority.NONE:
+            await interaction.response.send_message(
+                "You no longer have the **Manage settings** capability.", ephemeral=True
+            )
+            return False
         return True
 
     async def _turn(self, interaction: discord.Interaction, delta: int) -> None:
@@ -115,7 +125,6 @@ class FlavorCog(commands.Cog):
         name="flavor",
         description="Customize narration lines for activities and games",
         guild_only=True,
-        default_permissions=discord.Permissions(administrator=True),
     )
 
     def __init__(self, bot: EconomyBot) -> None:
@@ -125,14 +134,13 @@ class FlavorCog(commands.Cog):
 
     async def _authorise(self, interaction: discord.Interaction) -> GuildSettings | None:
         assert interaction.guild_id is not None
-        if not is_economy_admin(
-            interaction.user.id,
-            guild_owner_id=interaction.guild.owner_id if interaction.guild else None,
-            app_owner_ids=self.bot.settings.bot_owner_ids,
-            has_administrator=has_admin_permission(interaction.user),
-        ):
+        standing, _grant = await resolve_capability(
+            self.bot, interaction, Capability.MANAGE_SETTINGS
+        )
+        if standing is Authority.NONE:
             await interaction.response.send_message(
-                "You need Administrator permission to manage narration lines.",
+                "You need the **Manage settings** capability (or be the server owner) "
+                "to manage narration lines.",
                 ephemeral=True,
             )
             return None

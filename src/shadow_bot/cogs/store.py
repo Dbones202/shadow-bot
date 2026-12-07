@@ -21,11 +21,13 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
+from shadow_bot.cogs._permissions import resolve_capability
 from shadow_bot.db import economy
 from shadow_bot.db import store as store_db
 from shadow_bot.db.models import GuildSettings
 from shadow_bot.domain.amounts import CurrencyStyle, format_money
-from shadow_bot.domain.authority import Authority, authority_of, has_admin_permission
+from shadow_bot.domain.authority import Authority
+from shadow_bot.domain.permissions import Capability
 from shadow_bot.domain.store import StoreError
 
 if TYPE_CHECKING:
@@ -35,7 +37,9 @@ LOGGER = logging.getLogger(__name__)
 
 NOT_CONFIGURED = "This server has no economy yet. The server owner can create one with `/setup`."
 DISABLED = "The economy is currently disabled on this server."
-ADMIN_ONLY = "You need economy admin authority to manage the store."
+ADMIN_ONLY = (
+    "You need the **Manage settings** capability (or be the server owner) to manage the store."
+)
 
 
 class StoreCog(commands.Cog):
@@ -60,12 +64,9 @@ class StoreCog(commands.Cog):
             return None
         return settings
 
-    def _is_admin(self, interaction: discord.Interaction) -> bool:
-        standing = authority_of(
-            interaction.user.id,
-            guild_owner_id=interaction.guild.owner_id if interaction.guild else None,
-            app_owner_ids=self.bot.settings.bot_owner_ids,
-            has_administrator=has_admin_permission(interaction.user),
+    async def _can_manage(self, interaction: discord.Interaction) -> bool:
+        standing, _grant = await resolve_capability(
+            self.bot, interaction, Capability.MANAGE_SETTINGS
         )
         return standing is not Authority.NONE
 
@@ -187,7 +188,7 @@ class StoreCog(commands.Cog):
         description: str = "",
         stock: app_commands.Range[int, 0] | None = None,
     ) -> None:
-        if not self._is_admin(interaction):
+        if not await self._can_manage(interaction):
             await interaction.response.send_message(ADMIN_ONLY, ephemeral=True)
             return
         settings = await self._settings_or_reply(interaction)
@@ -239,7 +240,7 @@ class StoreCog(commands.Cog):
         unlimited_stock: bool | None = None,
         enabled: bool | None = None,
     ) -> None:
-        if not self._is_admin(interaction):
+        if not await self._can_manage(interaction):
             await interaction.response.send_message(ADMIN_ONLY, ephemeral=True)
             return
         assert interaction.guild_id is not None
@@ -267,7 +268,7 @@ class StoreCog(commands.Cog):
     @app_commands.describe(name="Item to remove")
     @app_commands.autocomplete(name=_any_item_autocomplete)
     async def removeitem(self, interaction: discord.Interaction, name: str) -> None:
-        if not self._is_admin(interaction):
+        if not await self._can_manage(interaction):
             await interaction.response.send_message(ADMIN_ONLY, ephemeral=True)
             return
         assert interaction.guild_id is not None

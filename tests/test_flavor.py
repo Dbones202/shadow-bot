@@ -133,11 +133,11 @@ def _settings():
     )
 
 
-def test_flavor_cog_registers_admin_group_and_subcommands() -> None:
+def test_flavor_cog_registers_group_and_subcommands() -> None:
     cog = FlavorCog(_make_bot())  # type: ignore[arg-type]
     (group,) = cog.get_app_commands()
     assert group.name == "flavor"
-    assert group.default_permissions == discord.Permissions(administrator=True)
+    assert group.default_permissions is None
     assert {cmd.name for cmd in group.commands} == {
         "add",
         "list",
@@ -162,7 +162,7 @@ async def test_outcome_autocomplete_filters_by_selected_category() -> None:
 @pytest.mark.asyncio
 async def test_non_admin_is_rejected_by_flavor_add() -> None:
     cog = FlavorCog(_make_bot())  # type: ignore[arg-type]
-    caller = SimpleNamespace(id=10, guild_permissions=SimpleNamespace(administrator=False))
+    caller = SimpleNamespace(id=10, roles=[])
     interaction = SimpleNamespace(
         user=caller,
         guild_id=1,
@@ -178,7 +178,7 @@ async def test_non_admin_is_rejected_by_flavor_add() -> None:
         "{user} made {amount}.",
     )
     msg = interaction.response.send_message.await_args.args[0]
-    assert "Administrator" in msg
+    assert "Manage settings" in msg
     assert interaction.response.send_message.await_args.kwargs["ephemeral"] is True
 
 

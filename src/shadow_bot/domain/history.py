@@ -33,12 +33,15 @@ CATEGORY_FILTERS: dict[str, tuple[str, ...]] = {
     ),
     "games": ("game_entry", "game_refund", "game_prize"),
     "store": ("store_purchase",),
-    "admin": ("admin_grant", "admin_remove"),
+    "admin": ("admin_grant", "admin_remove", "admin_reset"),
 }
 
 AUDIT_EVENT_TYPES: tuple[str, ...] = (
     "currency_created",
     "currency_removed",
+    "account_reset",
+    "permission_granted",
+    "permission_revoked",
     "interest_paid",
     "game_complete",
     "game_cancelled",
@@ -186,6 +189,8 @@ def format_ledger_line(row: LedgerRow, style: CurrencyStyle) -> str:
         wallet = _wallet_label(row.cash_delta, row.bank_delta)
         net = row.cash_delta + row.bank_delta
         body = f"**Admin removal** ({wallet}) · {format_signed_money(net, style)}"
+    elif cat == "admin_reset":
+        body = f"**Account reset** · cash {row.cash_delta:+,}, bank {row.bank_delta:+,}"
     elif cat == "role_income":
         role_id = row.details.get("role_id")
         role_text = f" (<@&{role_id}>)" if role_id else ""
@@ -244,7 +249,12 @@ def format_audit_line(row: AuditRow, style: CurrencyStyle) -> str:
 
     if row.event_type == "currency_created":
         amount = _int_detail(row.details, "amount") or 0
-        if row.details.get("reason") == "hungrygames_seed":
+        if not row.succeeded:
+            reason = str(row.details.get("reason") or "denied")
+            body = (
+                f"**Currency create denied** · {actor} · {format_money(amount, style)} ({reason})"
+            )
+        elif row.details.get("reason") == "hungrygames_seed":
             body = (
                 f"**Game seed** · {actor} seeded "
                 f"{format_money(amount, style)}{f' ({authority})' if authority else ''}"
@@ -257,15 +267,44 @@ def format_audit_line(row: AuditRow, style: CurrencyStyle) -> str:
                 f"+{format_money(amount, style)} ({dest}{auth_note})"
             )
     elif row.event_type == "currency_removed":
+        if not row.succeeded:
+            amount = _int_detail(row.details, "amount") or 0
+            reason = str(row.details.get("reason") or "denied")
+            body = (
+                f"**Currency remove denied** · {actor} · {format_money(amount, style)} ({reason})"
+            )
+        else:
+            subject = _mention_or_departed(row.subject_user_id)
+            removed = _int_detail(row.details, "removed") or 0
+            uncollected = _int_detail(row.details, "uncollected") or 0
+            source = str(row.details.get("source") or "cash")
+            shortfall = (
+                f" ({format_money(uncollected, style)} uncollected)" if uncollected > 0 else ""
+            )
+            body = (
+                f"**Currency removed** · {actor} → {subject} · "
+                f"-{format_money(removed, style)} ({source}{auth_note}){shortfall}"
+            )
+    elif row.event_type == "account_reset":
         subject = _mention_or_departed(row.subject_user_id)
-        removed = _int_detail(row.details, "removed") or 0
-        uncollected = _int_detail(row.details, "uncollected") or 0
-        source = str(row.details.get("source") or "cash")
-        shortfall = f" ({format_money(uncollected, style)} uncollected)" if uncollected > 0 else ""
+        prev_cash = _int_detail(row.details, "previous_cash") or 0
+        prev_bank = _int_detail(row.details, "previous_bank") or 0
         body = (
-            f"**Currency removed** · {actor} → {subject} · "
-            f"-{format_money(removed, style)} ({source}{auth_note}){shortfall}"
+            f"**Account reset** · {actor} → {subject} · "
+            f"was cash {prev_cash:,}, bank {prev_bank:,}{auth_note}"
         )
+    elif row.event_type == "permission_granted":
+        role_id = row.details.get("role_id")
+        cap = str(row.details.get("capability") or "")
+        role_text = f"<@&{role_id}>" if role_id else "role"
+        denied = " (denied)" if not row.succeeded else ""
+        body = f"**Permission granted**{denied} · {actor} → {role_text} · `{cap}`"
+    elif row.event_type == "permission_revoked":
+        role_id = row.details.get("role_id")
+        cap = str(row.details.get("capability") or "")
+        role_text = f"<@&{role_id}>" if role_id else "role"
+        denied = " (denied)" if not row.succeeded else ""
+        body = f"**Permission revoked**{denied} · {actor} → {role_text} · `{cap}`"
     elif row.event_type == "interest_paid":
         accounts = _int_detail(row.details, "accounts_paid") or 0
         total = _int_detail(row.details, "total_paid") or 0

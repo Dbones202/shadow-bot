@@ -274,11 +274,78 @@ def test_format_audit_line_covers_all_known_and_unknown_events() -> None:
     )
     assert cancelled == f"{TS} — **Game cancelled** (too_few_players, 2 refunded)"
 
-    other = format_audit_line(
-        _audit("permission_granted", succeeded=False, actor_user_id=111, subject_user_id=222),
+    admin_reset = format_ledger_line(
+        _ledger("admin_reset", cash_delta=-500, bank_delta=-1_200),
         STYLE,
     )
-    assert other == f"{TS} — **Permission Granted** (denied) · <@111> → <@222>"
+    assert admin_reset == f"{TS} — **Account reset** · cash -500, bank -1,200"
+
+    account_reset = format_audit_line(
+        _audit(
+            "account_reset",
+            actor_user_id=111,
+            subject_user_id=222,
+            details={"previous_cash": 500, "previous_bank": 1200, "authority": "delegated"},
+        ),
+        STYLE,
+    )
+    assert account_reset == (
+        f"{TS} — **Account reset** · <@111> → <@222> · was cash 500, bank 1,200, delegated"
+    )
+
+    granted = format_audit_line(
+        _audit(
+            "permission_granted",
+            actor_user_id=111,
+            details={"role_id": "555", "capability": "create_currency"},
+        ),
+        STYLE,
+    )
+    assert granted == f"{TS} — **Permission granted** · <@111> → <@&555> · `create_currency`"
+
+    revoked = format_audit_line(
+        _audit(
+            "permission_revoked",
+            actor_user_id=111,
+            details={"role_id": "555", "capability": "create_currency"},
+        ),
+        STYLE,
+    )
+    assert revoked == f"{TS} — **Permission revoked** · <@111> → <@&555> · `create_currency`"
+
+    denied_create = format_audit_line(
+        _audit(
+            "currency_created",
+            succeeded=False,
+            actor_user_id=111,
+            details={"amount": 5000, "reason": "exceeds daily limit"},
+        ),
+        STYLE,
+    )
+    assert (
+        denied_create
+        == f"{TS} — **Currency create denied** · <@111> · 🪙 5,000 coins (exceeds daily limit)"
+    )
+
+    denied_remove = format_audit_line(
+        _audit(
+            "currency_removed",
+            succeeded=False,
+            actor_user_id=111,
+            details={"amount": 2000, "reason": "exceeds per-action limit"},
+        ),
+        STYLE,
+    )
+    assert (
+        denied_remove
+        == f"{TS} — **Currency remove denied** · <@111> · 🪙 2,000 coins (exceeds per-action limit)"
+    )
+
+    other = format_audit_line(
+        _audit("custom_event", succeeded=False, actor_user_id=111, subject_user_id=222),
+        STYLE,
+    )
+    assert other == f"{TS} — **Custom Event** (denied) · <@111> → <@222>"
 
 
 # --- Cog wiring & access control --------------------------------------------
@@ -313,7 +380,7 @@ def test_history_and_audit_commands_are_registered() -> None:
     admin_cog = AdminEconomyCog(_make_bot())  # type: ignore[arg-type]
     (group,) = admin_cog.get_app_commands()
     assert group.name == "economy"
-    assert {"add", "remove", "audit"} <= {cmd.name for cmd in group.commands}
+    assert {"add", "remove", "reset", "audit"} <= {cmd.name for cmd in group.commands}
 
 
 @pytest.mark.asyncio
@@ -330,7 +397,7 @@ async def test_non_admin_cannot_view_another_members_history() -> None:
         id=10,
         display_name="Alice",
         bot=False,
-        guild_permissions=SimpleNamespace(administrator=False),
+        roles=[],
     )
     other = SimpleNamespace(id=20, display_name="Bob", bot=False)
     interaction = SimpleNamespace(
@@ -362,7 +429,7 @@ async def test_admin_can_view_another_members_history_and_gets_embed() -> None:
         id=1,
         display_name="Owner",
         bot=False,
-        guild_permissions=SimpleNamespace(administrator=True),
+        roles=[],
     )
     other = SimpleNamespace(id=20, display_name="Bob", bot=False)
     interaction = SimpleNamespace(
@@ -403,7 +470,7 @@ async def test_economy_audit_renders_events_for_admin() -> None:
         id=1,
         display_name="Owner",
         bot=False,
-        guild_permissions=SimpleNamespace(administrator=True),
+        roles=[],
     )
     interaction = SimpleNamespace(
         user=admin_user,

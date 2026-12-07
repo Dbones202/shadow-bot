@@ -28,13 +28,15 @@ from discord import app_commands
 from discord.ext import commands, tasks
 
 from shadow_bot.cogs._narration import guild_library
+from shadow_bot.cogs._permissions import resolve_capability
 from shadow_bot.db import economy, game_stats
 from shadow_bot.db import games as game_db
+from shadow_bot.db import permissions as permissions_db
 from shadow_bot.db.models import Game, GuildSettings
 from shadow_bot.domain import cards
 from shadow_bot.domain.amounts import MAX_AMOUNT, AmountError, CurrencyStyle, format_money
 from shadow_bot.domain.amounts import parse_amount as parse
-from shadow_bot.domain.authority import has_admin_permission, is_economy_admin
+from shadow_bot.domain.authority import Authority
 from shadow_bot.domain.banking import BankingError
 from shadow_bot.domain.durations import (
     DurationError,
@@ -44,6 +46,7 @@ from shadow_bot.domain.durations import (
 )
 from shadow_bot.domain.games import EventKind, RoundPlan
 from shadow_bot.domain.narration import NarrationLibrary, NarrationSession, render
+from shadow_bot.domain.permissions import Capability, local_calendar_date
 
 if TYPE_CHECKING:
     from shadow_bot.bot import EconomyBot
@@ -135,6 +138,13 @@ class OutcomesModal(discord.ui.Modal, title="Set the outcomes"):
         self._settings = settings
 
     async def on_submit(self, interaction: discord.Interaction) -> None:
+        if not await self._cog._can_manage_games(interaction):
+            await interaction.response.send_message(
+                "You need the **Manage activities** capability (or be the server owner) "
+                "to start a game.",
+                ephemeral=True,
+            )
+            return
         await self._cog._open_signups(
             interaction,
             self._params,
@@ -306,16 +316,11 @@ class GamesCog(commands.Cog):
 
     # --- Commands -------------------------------------------------------------
 
-    def _is_admin(self, interaction: discord.Interaction) -> bool:
-        # Single place to widen later: capability grants would plug in here, and
-        # `economy_role_permissions.per_action_limit` is already the right shape
-        # for bounding how large a seed a delegated role may set.
-        return is_economy_admin(
-            interaction.user.id,
-            guild_owner_id=interaction.guild.owner_id if interaction.guild else None,
-            app_owner_ids=self.bot.settings.bot_owner_ids,
-            has_administrator=has_admin_permission(interaction.user),
+    async def _can_manage_games(self, interaction: discord.Interaction) -> bool:
+        standing, _grant = await resolve_capability(
+            self.bot, interaction, Capability.MANAGE_ACTIVITIES
         )
+        return standing is not Authority.NONE
 
     async def _settings(self, interaction: discord.Interaction) -> GuildSettings | None:
         assert interaction.guild_id is not None
@@ -358,9 +363,11 @@ class GamesCog(commands.Cog):
         style: app_commands.Choice[str] | None = None,
         round_time: str | None = None,
     ) -> None:
-        if not self._is_admin(interaction):
+        if not await self._can_manage_games(interaction):
             await interaction.response.send_message(
-                "You need Administrator permission to start a game.", ephemeral=True
+                "You need the **Manage activities** capability (or be the server owner) "
+                "to start a game.",
+                ephemeral=True,
             )
             return
         settings = await self._settings(interaction)
@@ -395,8 +402,21 @@ class GamesCog(commands.Cog):
         # An organizer-defined game needs three pieces of text, and a modal is
         # both the natural way to prompt and the only way to get multi-line
         # boxes. Sending the modal *is* the interaction response, so the game is
-        # created from the modal's submit rather than here.
+        # created from the modal's submit rather than here. Check CREATE_CURRENCY
+        # up front so a caller without seeding rights doesn't fill out the modal
+        # only to be rejected on submit.
         if chosen_style == "organizer_defined":
+            if params.seeded_pot > 0:
+                seed_standing, _ = await resolve_capability(
+                    self.bot, interaction, Capability.CREATE_CURRENCY
+                )
+                if seed_standing is Authority.NONE:
+                    await interaction.response.send_message(
+                        "Seeding a game pot creates currency and requires the **Create currency** "
+                        "capability (or be the server owner).",
+                        ephemeral=True,
+                    )
+                    return
             await interaction.response.send_modal(OutcomesModal(self, params, settings))
             return
 
@@ -425,27 +445,81 @@ class GamesCog(commands.Cog):
         """Create the game and post the signup embed. Shared by both start paths."""
         assert interaction.guild_id is not None
         winner, killed_by, killed_self = outcomes or (None, None, None)
+
+        seed_standing = Authority.NONE
+        seed_grant = None
+        if params.seeded_pot > 0:
+            seed_standing, seed_grant = await resolve_capability(
+                self.bot, interaction, Capability.CREATE_CURRENCY
+            )
+            if seed_standing is Authority.NONE:
+                await interaction.response.send_message(
+                    "Seeding a game pot creates currency and requires the **Create currency** "
+                    "capability (or be the server owner).",
+                    ephemeral=True,
+                )
+                return
+
+        denied_reason: str | None = None
         try:
             async with self.bot.database.sessions.begin() as session:
-                game = await game_db.create_game(
-                    session,
-                    interaction.guild_id,
-                    channel_id=interaction.channel_id or 0,
-                    created_by=interaction.user.id,
-                    entry_fee=params.entry_fee,
-                    seeded_pot=params.seeded_pot,
-                    min_players=params.min_players,
-                    signup_seconds=params.signup_seconds,
-                    round_seconds=params.round_seconds,
-                    style=params.style,
-                    outcome_winner=winner,
-                    outcome_killed_by=killed_by,
-                    outcome_killed_self=killed_self,
-                )
-                closes = game.signup_closes_at
-                game_id = game.id
+                if (
+                    params.seeded_pot > 0
+                    and seed_standing is Authority.DELEGATED
+                    and seed_grant is not None
+                ):
+                    today = local_calendar_date(datetime.now(UTC), settings.timezone)
+                    limit_check = await permissions_db.consume_capability_usage(
+                        session,
+                        interaction.guild_id,
+                        user_id=interaction.user.id,
+                        capability=Capability.CREATE_CURRENCY,
+                        amount=params.seeded_pot,
+                        grant=seed_grant,
+                        usage_date=today,
+                    )
+                    if not limit_check.allowed:
+                        denied_reason = (
+                            limit_check.reason or "Seed exceeds your currency creation limit."
+                        )
+                        await permissions_db.record_denied_audit(
+                            session,
+                            interaction.guild_id,
+                            event_type="currency_created",
+                            actor_id=interaction.user.id,
+                            target_id=None,
+                            capability=Capability.CREATE_CURRENCY,
+                            amount=params.seeded_pot,
+                            reason=denied_reason,
+                            authority=seed_standing.value,
+                            extra={"context": "hungrygames_seed"},
+                        )
+
+                if denied_reason is None:
+                    game = await game_db.create_game(
+                        session,
+                        interaction.guild_id,
+                        channel_id=interaction.channel_id or 0,
+                        created_by=interaction.user.id,
+                        entry_fee=params.entry_fee,
+                        seeded_pot=params.seeded_pot,
+                        min_players=params.min_players,
+                        signup_seconds=params.signup_seconds,
+                        round_seconds=params.round_seconds,
+                        style=params.style,
+                        outcome_winner=winner,
+                        outcome_killed_by=killed_by,
+                        outcome_killed_self=killed_self,
+                        seed_authority=seed_standing.value if params.seeded_pot > 0 else None,
+                    )
+                    closes = game.signup_closes_at
+                    game_id = game.id
         except game_db.GameError as exc:
             await interaction.response.send_message(str(exc), ephemeral=True)
+            return
+
+        if denied_reason is not None:
+            await interaction.response.send_message(denied_reason, ephemeral=True)
             return
 
         money = CurrencyStyle.from_settings(settings)
@@ -637,9 +711,11 @@ class GamesCog(commands.Cog):
 
     @group.command(name="cancel", description="Cancel the current game and refund entry fees")
     async def cancel(self, interaction: discord.Interaction) -> None:
-        if not self._is_admin(interaction):
+        if not await self._can_manage_games(interaction):
             await interaction.response.send_message(
-                "You need Administrator permission to cancel a game.", ephemeral=True
+                "You need the **Manage activities** capability (or be the server owner) "
+                "to cancel a game.",
+                ephemeral=True,
             )
             return
 
@@ -1125,7 +1201,6 @@ class GameConfigCog(commands.Cog):
         name="gameconfig",
         description="Configure games for this server",
         guild_only=True,
-        default_permissions=discord.Permissions(administrator=True),
     )
 
     def __init__(self, bot: EconomyBot) -> None:
@@ -1193,14 +1268,14 @@ class GameConfigCog(commands.Cog):
         battle_cards: app_commands.Choice[str] | None = None,
     ) -> None:
         assert interaction.guild_id is not None
-        if not is_economy_admin(
-            interaction.user.id,
-            guild_owner_id=interaction.guild.owner_id if interaction.guild else None,
-            app_owner_ids=self.bot.settings.bot_owner_ids,
-            has_administrator=has_admin_permission(interaction.user),
-        ):
+        standing, _grant = await resolve_capability(
+            self.bot, interaction, Capability.MANAGE_SETTINGS
+        )
+        if standing is Authority.NONE:
             await interaction.response.send_message(
-                "You do not have permission to change game settings.", ephemeral=True
+                "You need the **Manage settings** capability (or be the server owner) "
+                "to change game settings.",
+                ephemeral=True,
             )
             return
 

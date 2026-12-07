@@ -23,13 +23,14 @@ from discord import app_commands
 from discord.ext import commands
 
 from shadow_bot.cogs._narration import guild_library
+from shadow_bot.cogs._permissions import resolve_capability
 from shadow_bot.db import activities as activity_db
 from shadow_bot.db import economy
 from shadow_bot.db.models import GuildSettings
 from shadow_bot.domain.activities import Activity, ActivityError, describe_chance
 from shadow_bot.domain.amounts import MAX_AMOUNT, AmountError, CurrencyStyle, format_money
 from shadow_bot.domain.amounts import parse_amount as parse
-from shadow_bot.domain.authority import has_admin_permission, is_economy_admin
+from shadow_bot.domain.authority import Authority
 from shadow_bot.domain.durations import (
     DurationError,
     format_duration,
@@ -37,6 +38,7 @@ from shadow_bot.domain.durations import (
     relative_timestamp,
 )
 from shadow_bot.domain.narration import NarrationLibrary
+from shadow_bot.domain.permissions import Capability
 
 if TYPE_CHECKING:
     from shadow_bot.bot import EconomyBot
@@ -77,9 +79,8 @@ def _parse_chance(raw: str) -> Decimal:
 class ActivitiesCog(commands.Cog):
     group = app_commands.Group(
         name="activity",
-        description="Administrator tools for active income",
+        description="Configure active income activities",
         guild_only=True,
-        default_permissions=discord.Permissions(administrator=True),
     )
 
     def __init__(self, bot: EconomyBot) -> None:
@@ -91,18 +92,16 @@ class ActivitiesCog(commands.Cog):
             settings = await economy.get_settings(session, interaction.guild_id)
         if settings is None:
             await interaction.response.send_message(
-                "This server has no economy yet. An administrator can create one with `/setup`.",
+                "This server has no economy yet. The server owner can create one with `/setup`.",
                 ephemeral=True,
             )
         return settings
 
-    def _is_admin(self, interaction: discord.Interaction) -> bool:
-        return is_economy_admin(
-            interaction.user.id,
-            guild_owner_id=interaction.guild.owner_id if interaction.guild else None,
-            app_owner_ids=self.bot.settings.bot_owner_ids,
-            has_administrator=has_admin_permission(interaction.user),
+    async def _can_manage(self, interaction: discord.Interaction) -> bool:
+        standing, _grant = await resolve_capability(
+            self.bot, interaction, Capability.MANAGE_ACTIVITIES
         )
+        return standing is not Authority.NONE
 
     # --- Configuration --------------------------------------------------------
 
@@ -128,9 +127,11 @@ class ActivitiesCog(commands.Cog):
         fine_min: str,
         fine_max: str,
     ) -> None:
-        if not self._is_admin(interaction):
+        if not await self._can_manage(interaction):
             await interaction.response.send_message(
-                "You need Administrator permission to configure activities.", ephemeral=True
+                "You need the **Manage activities** capability (or be the server owner) "
+                "to configure activities.",
+                ephemeral=True,
             )
             return
         settings = await self._settings(interaction)
@@ -221,9 +222,11 @@ class ActivitiesCog(commands.Cog):
     async def _toggle(
         self, interaction: discord.Interaction, activity: Activity, enabled: bool
     ) -> None:
-        if not self._is_admin(interaction):
+        if not await self._can_manage(interaction):
             await interaction.response.send_message(
-                "You need Administrator permission to configure activities.", ephemeral=True
+                "You need the **Manage activities** capability (or be the server owner) "
+                "to configure activities.",
+                ephemeral=True,
             )
             return
 
