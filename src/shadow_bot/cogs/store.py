@@ -222,9 +222,8 @@ class StoreCog(commands.Cog):
                     )
             if role in interaction.user.roles:
                 return f"You already have {role.mention}.", None
-        elif kind is EffectType.REMOVE_ROLE:
-            if role not in interaction.user.roles:
-                return f"You don't currently have {role.mention}.", None
+        elif kind is EffectType.REMOVE_ROLE and role not in interaction.user.roles:
+            return f"You don't currently have {role.mention}.", None
 
         return None, role
 
