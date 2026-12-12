@@ -412,7 +412,7 @@ async def test_logging_setup_uses_private_channel_overwrites() -> None:
         everyone: discord.PermissionOverwrite(view_channel=False),
         owner: discord.PermissionOverwrite(view_channel=True),
         bot_member: discord.PermissionOverwrite(
-            view_channel=True, send_messages=True, embed_links=True
+            view_channel=True, send_messages=True, embed_links=True, attach_files=True
         ),
         auditor: discord.PermissionOverwrite(view_channel=True, send_messages=False),
     }
@@ -421,8 +421,17 @@ async def test_logging_setup_uses_private_channel_overwrites() -> None:
 
 @pytest.mark.asyncio
 async def test_cache_fill_cannot_restore_settings_invalidated_during_read() -> None:
+    import asyncio
+
     service = AuditLogService(_make_bot())  # type: ignore[arg-type]
     guild_id = 100
+    stale = SimpleNamespace(
+        enabled_categories=["messages"],
+        category_channels={},
+        message_content_mode="database",
+        ignored_channel_ids=[],
+        media_log_channel_id=None,
+    )
     latest = SimpleNamespace(
         enabled_categories=["messages"],
         category_channels={},
@@ -431,18 +440,32 @@ async def test_cache_fill_cannot_restore_settings_invalidated_during_read() -> N
         media_log_channel_id=None,
     )
 
-    async def read_settings(_session, guild_id: int):
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def read_settings(_session, _guild_id: int):
         if read.await_count == 1:
-            service.invalidate(guild_id)
-            return None  # The read started before settings were saved.
+            started.set()
+            await release.wait()
+            return stale  # Read started before the mode switch committed.
         return latest
 
     read = AsyncMock(side_effect=read_settings)
     with patch("shadow_bot.services.audit_log.logging_db.get_log_settings", read):
-        await service.get_settings(guild_id)
-        current = await service.get_settings(guild_id)
+        task = asyncio.create_task(service.get_settings(guild_id))
+        await started.wait()
+        # Mode switch to `channel` commits mid-read and bumps generation.
+        service.invalidate(guild_id)
+        release.set()
+        first_result = await task
 
-    assert current.message_content_mode is MessageContentMode.CHANNEL
+    assert first_result.message_content_mode is MessageContentMode.CHANNEL
+    assert read.await_count == 2
+    # Subsequent call hits the refreshed cache without another DB read.
+    with patch("shadow_bot.services.audit_log.logging_db.get_log_settings", read):
+        cached_result = await service.get_settings(guild_id)
+    assert cached_result.message_content_mode is MessageContentMode.CHANNEL
+    assert read.await_count == 2
 
 
 @pytest.mark.asyncio
@@ -1161,3 +1184,184 @@ async def test_record_server_event_logs_warning_and_does_not_raise_on_db_error(
         and "event_type=member_join" in rec.message
         for rec in caplog.records
     )
+
+
+def test_bot_channel_perm_errors_requires_attach_files_and_setup_grants_it() -> None:
+    from shadow_bot.cogs.logging_cog import _bot_channel_perm_errors
+
+    me = SimpleNamespace(id=999)
+    guild = SimpleNamespace(me=me)
+    perms_no_attach = SimpleNamespace(
+        view_channel=True, send_messages=True, embed_links=True, attach_files=False
+    )
+    channel = SimpleNamespace(permissions_for=lambda _member: perms_no_attach)
+
+    missing = _bot_channel_perm_errors(guild, channel, require_embed=True)  # type: ignore[arg-type]
+    assert missing == ["Attach Files"]
+
+    # Media channel does not require embed or attach_files.
+    missing_media = _bot_channel_perm_errors(
+        guild,
+        channel,
+        require_embed=False,
+        require_attach_files=False,  # type: ignore[arg-type]
+    )
+    assert missing_media == []
+
+
+@pytest.mark.asyncio
+async def test_logging_setup_grants_attach_files_in_bot_overwrite() -> None:
+    bot = _make_bot()
+    cog = LoggingCog(bot)  # type: ignore[arg-type]
+    me = discord.Object(id=999)
+    owner = discord.Object(id=1)
+    default_role = discord.Object(id=0)
+    created_channel = SimpleNamespace(id=777, mention="<#777>")
+    captured_overwrites: dict[object, discord.PermissionOverwrite] = {}
+
+    async def _create_text_channel(*, name: str, overwrites: dict, reason: str):
+        captured_overwrites.update(overwrites)
+        return created_channel
+
+    guild = SimpleNamespace(
+        id=100,
+        me=me,
+        owner=owner,
+        default_role=default_role,
+        get_role=lambda _rid: None,
+        create_text_channel=AsyncMock(side_effect=_create_text_channel),
+    )
+    interaction = SimpleNamespace(
+        guild=guild,
+        guild_id=100,
+        user=SimpleNamespace(id=1),
+        response=SimpleNamespace(send_message=AsyncMock()),
+    )
+    fake_settings = SimpleNamespace(enabled_categories=["bot_actions", "members"])
+    with (
+        patch.object(
+            cog, "_require_capability", AsyncMock(return_value=SimpleNamespace(value="owner"))
+        ),
+        patch("shadow_bot.cogs.logging_cog.permissions_db.list_grants", AsyncMock(return_value=[])),
+        patch(
+            "shadow_bot.cogs.logging_cog.logging_db.route_enabled_categories_to_channel",
+            AsyncMock(return_value=(fake_settings, {})),
+        ),
+        patch("shadow_bot.cogs.logging_cog.logging_db.record_bot_audit_event", AsyncMock()),
+    ):
+        await cog.setup_channel.callback(cog, interaction)  # type: ignore[arg-type]
+
+    assert me in captured_overwrites
+    assert captured_overwrites[me].attach_files is True
+    assert captured_overwrites[me].embed_links is True
+    assert captured_overwrites[me].send_messages is True
+    assert captured_overwrites[me].view_channel is True
+
+
+@pytest.mark.asyncio
+async def test_send_embed_falls_back_to_chunked_code_blocks_when_upload_rejected() -> None:
+    bot = _make_bot()
+    service = AuditLogService(bot)  # type: ignore[arg-type]
+    channel = MagicMock(spec=discord.TextChannel)
+
+    long_text = "PART1-" + ("A" * 2000) + "-PART2-" + ("B" * 2000) + "-END"
+    spec = build_server_event_embed_spec(
+        category=LogCategory.MESSAGES,
+        event_type="message_delete",
+        actor_user_id=None,
+        subject_user_id=42,
+        channel_id=10,
+        details={"message_id": 888},
+        content={"content": long_text},
+        content_mode=MessageContentMode.CHANNEL,
+    )
+    assert spec.attachment is not None
+
+    sent_calls: list[tuple[tuple, dict]] = []
+
+    async def _fake_send(*args, **kwargs):
+        if "file" in kwargs:
+            raise discord.Forbidden(SimpleNamespace(status=403, reason="Forbidden"), "no attach")
+        sent_calls.append((args, kwargs))
+        return SimpleNamespace(id=5000 + len(sent_calls))
+
+    channel.send = AsyncMock(side_effect=_fake_send)
+    bot.get_channel = MagicMock(return_value=channel)
+
+    assert await service._send_embed(555, spec) is True
+    # First fallback call sends the embed without a file; subsequent calls send chunked code blocks.
+    assert len(sent_calls) >= 3
+    assert "embed" in sent_calls[0][1] and "file" not in sent_calls[0][1]
+    assert (
+        sent_calls[0][1]["allowed_mentions"].to_dict() == discord.AllowedMentions.none().to_dict()
+    )
+
+    reconstructed = ""
+    for args, kwargs in sent_calls[1:]:
+        body = args[0]
+        assert body.startswith("```\n") and body.endswith("\n```")
+        inner = body[len("```\n") : -len("\n```")]
+        assert len(inner) <= 1900
+        assert len(body) <= 2000
+        assert kwargs["allowed_mentions"].to_dict() == discord.AllowedMentions.none().to_dict()
+        reconstructed += inner
+
+    assert long_text in reconstructed
+
+
+@pytest.mark.asyncio
+async def test_record_server_event_does_not_leak_message_content_into_logs(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    from sqlalchemy.exc import OperationalError
+
+    bot = _make_bot()
+    service = AuditLogService(bot)  # type: ignore[arg-type]
+    guild = SimpleNamespace(id=100)
+    settings = CachedLogSettings(
+        enabled_categories=frozenset({"messages"}),
+        category_channels={},
+        message_content_mode=MessageContentMode.DATABASE,
+        ignored_channel_ids=frozenset(),
+        media_log_channel_id=None,
+    )
+    secret_text = "TOP_SECRET_USER_MESSAGE_99112233"
+
+    class _FakeOrig(Exception):
+        sqlstate = "57P01"
+
+    exc = OperationalError(
+        "INSERT INTO server_log_events VALUES (:content)",
+        {"content": secret_text},
+        _FakeOrig(f"failing row contains ({secret_text})"),
+    )
+
+    with (
+        patch.object(service, "get_settings", AsyncMock(return_value=settings)),
+        patch(
+            "shadow_bot.services.audit_log.logging_db.get_or_create_log_settings",
+            AsyncMock(),
+        ),
+        patch(
+            "shadow_bot.services.audit_log.logging_db.insert_server_log_event",
+            AsyncMock(side_effect=exc),
+        ),
+        caplog.at_level("WARNING"),
+    ):
+        ok = await service.record_server_event(
+            guild,
+            LogCategory.MESSAGES,
+            "message_delete",
+            subject_id=42,
+            content={"content": secret_text},
+        )
+
+    assert ok is False
+    assert caplog.records
+    full_log = "\n".join(rec.getMessage() for rec in caplog.records)
+    assert secret_text not in full_log
+    assert "guild=100" in full_log
+    assert "category=messages" in full_log
+    assert "event_type=message_delete" in full_log
+    assert "OperationalError" in full_log
+    assert "57P01" in full_log

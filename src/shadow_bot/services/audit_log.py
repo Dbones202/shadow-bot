@@ -69,6 +69,21 @@ class CachedLogSettings:
         )
 
 
+def _db_error_summary(exc: SQLAlchemyError) -> tuple[str, str | None]:
+    """Return ``(exception_class_name, sqlstate)`` without formatting SQL parameters."""
+    orig = getattr(exc, "orig", None)
+    sqlstate = getattr(orig, "sqlstate", None)
+    return type(exc).__name__, sqlstate
+
+
+def _chunk_fallback_content(text: str, *, max_chars: int = 1900) -> list[str]:
+    """Split text into <= ``max_chars`` chunks safe to wrap in a Markdown code block."""
+    safe = text.replace("```", "`\u200b``")
+    if not safe:
+        return [""]
+    return [safe[i : i + max_chars] for i in range(0, len(safe), max_chars)]
+
+
 def embed_from_spec(spec: LogEmbedSpec) -> discord.Embed:
     """Convert a pure ``LogEmbedSpec`` into a ``discord.Embed``."""
     embed = discord.Embed(
@@ -120,16 +135,18 @@ class AuditLogService:
         if cached is not None and now < cached[0]:
             return cached[1]
 
-        generation = self._cache_generation.get(guild_id, 0)
-        async with self.bot.database.sessions() as session:
-            row = await logging_db.get_log_settings(session, guild_id)
+        snapshot = CachedLogSettings.defaults()
+        for _ in range(3):
+            generation = self._cache_generation.get(guild_id, 0)
+            async with self.bot.database.sessions() as session:
+                row = await logging_db.get_log_settings(session, guild_id)
 
-        if row is not None:
-            self._ensured_guilds.add(guild_id)
-        snapshot = self._snapshot_from_row(row)
-
-        if self._cache_generation.get(guild_id, 0) == generation:
-            self._cache[guild_id] = (time.monotonic() + self._cache_ttl, snapshot)
+            snapshot = self._snapshot_from_row(row)
+            if self._cache_generation.get(guild_id, 0) == generation:
+                if row is not None:
+                    self._ensured_guilds.add(guild_id)
+                self._cache[guild_id] = (time.monotonic() + self._cache_ttl, snapshot)
+                return snapshot
         return snapshot
 
     async def ensure_settings(self, guild_id: int) -> CachedLogSettings:
@@ -137,14 +154,17 @@ class AuditLogService:
         if guild_id in self._ensured_guilds:
             return await self.get_settings(guild_id)
 
-        generation = self._cache_generation.get(guild_id, 0)
-        async with self.bot.database.sessions.begin() as session:
-            row = await logging_db.get_or_create_log_settings(session, guild_id)
+        snapshot = CachedLogSettings.defaults()
+        for _ in range(3):
+            generation = self._cache_generation.get(guild_id, 0)
+            async with self.bot.database.sessions.begin() as session:
+                row = await logging_db.get_or_create_log_settings(session, guild_id)
 
-        self._ensured_guilds.add(guild_id)
-        snapshot = self._snapshot_from_row(row)
-        if self._cache_generation.get(guild_id, 0) == generation:
-            self._cache[guild_id] = (time.monotonic() + self._cache_ttl, snapshot)
+            self._ensured_guilds.add(guild_id)
+            snapshot = self._snapshot_from_row(row)
+            if self._cache_generation.get(guild_id, 0) == generation:
+                self._cache[guild_id] = (time.monotonic() + self._cache_ttl, snapshot)
+                return snapshot
         return snapshot
 
     async def is_configured_log_channel(self, guild_id: int, channel_id: int | None) -> bool:
@@ -169,20 +189,46 @@ class AuditLogService:
         if channel is None:
             LOGGER.warning("Audit log channel %s is unreachable or not messageable", channel_id)
             return False
-        send_kwargs: dict[str, Any] = {
-            "embed": embed_from_spec(spec),
-            "allowed_mentions": discord.AllowedMentions.none(),
-        }
-        if spec.attachment is not None:
-            send_kwargs["file"] = discord.File(
-                io.BytesIO(spec.attachment.content.encode("utf-8")),
-                filename=spec.attachment.filename,
-            )
+        allowed = discord.AllowedMentions.none()
+        embed = embed_from_spec(spec)
+        if spec.attachment is None:
+            try:
+                await channel.send(embed=embed, allowed_mentions=allowed)
+                return True
+            except discord.HTTPException as exc:
+                LOGGER.warning(
+                    "Failed to send audit log embed to channel %s: %s",
+                    channel_id,
+                    type(exc).__name__,
+                )
+                return False
+
+        file_obj = discord.File(
+            io.BytesIO(spec.attachment.content.encode("utf-8")),
+            filename=spec.attachment.filename,
+        )
         try:
-            await channel.send(**send_kwargs)
+            await channel.send(embed=embed, file=file_obj, allowed_mentions=allowed)
             return True
         except discord.HTTPException as exc:
-            LOGGER.warning("Failed to send audit log embed to channel %s: %s", channel_id, exc)
+            LOGGER.warning(
+                "Failed to upload audit log attachment to channel %s (%s); "
+                "falling back to chunked messages",
+                channel_id,
+                type(exc).__name__,
+            )
+
+        try:
+            await channel.send(embed=embed, allowed_mentions=allowed)
+            for chunk in _chunk_fallback_content(spec.attachment.content):
+                await channel.send(f"```\n{chunk}\n```", allowed_mentions=allowed)
+            return True
+        except discord.HTTPException as exc:
+            LOGGER.warning(
+                "Failed to send fallback audit log messages to channel %s: %s",
+                channel_id,
+                type(exc).__name__,
+            )
             return False
 
     async def record_server_event(
@@ -202,12 +248,15 @@ class AuditLogService:
         try:
             settings = await self.get_settings(guild.id)
         except SQLAlchemyError as exc:
+            err_name, sqlstate = _db_error_summary(exc)
             LOGGER.warning(
-                "Failed to load log settings for guild=%s category=%s event_type=%s: %s",
+                "Failed to load log settings for guild=%s category=%s event_type=%s "
+                "error=%s sqlstate=%s",
                 guild.id,
                 cat.value,
                 event_type,
-                exc,
+                err_name,
+                sqlstate,
             )
             return False
 
@@ -237,12 +286,15 @@ class AuditLogService:
                     ensure_parent=False,
                 )
         except SQLAlchemyError as exc:
+            err_name, sqlstate = _db_error_summary(exc)
             LOGGER.warning(
-                "Failed to persist server event guild=%s category=%s event_type=%s: %s",
+                "Failed to persist server event guild=%s category=%s event_type=%s "
+                "error=%s sqlstate=%s",
                 guild.id,
                 cat.value,
                 event_type,
-                exc,
+                err_name,
+                sqlstate,
             )
             return False
 

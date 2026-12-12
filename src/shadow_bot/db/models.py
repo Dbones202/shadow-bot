@@ -325,6 +325,7 @@ class AuditEvent(Base):
     succeeded: Mapped[bool] = mapped_column(Boolean, nullable=False)
     details: Mapped[dict[str, Any]] = mapped_column("metadata", JSONB, default=dict, nullable=False)
     posted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    outbox_claimed_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), nullable=False, index=True
     )

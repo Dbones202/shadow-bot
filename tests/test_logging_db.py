@@ -159,12 +159,31 @@ async def test_outbox_concurrent_claim_skips_rows_locked_by_another_worker(sessi
             session, GUILD, event_type="media_requested", actor_user_id=ALICE
         )
 
+    # Concurrent in-flight claim skips locked row.
     async with sessions.begin() as first_worker:
         first_claim = await logging_db.claim_unposted_audit_events(first_worker)
         assert [row.id for row, _, _ in first_claim] == [event.id]
         async with sessions.begin() as second_worker:
             await second_worker.execute(text("SET LOCAL lock_timeout = '1s'"))
             assert await logging_db.claim_unposted_audit_events(second_worker) == []
+
+    # Even after first_worker commits, the committed lease prevents re-claim.
+    async with sessions.begin() as third_worker:
+        assert await logging_db.claim_unposted_audit_events(third_worker) == []
+
+    # Once the lease expires, the unposted row becomes claimable again.
+    async with sessions.begin() as session:
+        await session.execute(
+            text(
+                "UPDATE audit_events SET outbox_claimed_until = now() - interval '1 second' "
+                "WHERE id = :id"
+            ),
+            {"id": event.id},
+        )
+
+    async with sessions.begin() as fourth_worker:
+        reclaimed = await logging_db.claim_unposted_audit_events(fourth_worker)
+        assert [row.id for row, _, _ in reclaimed] == [event.id]
 
 
 async def test_purge_deletes_only_rows_past_retention_cutoffs(sessions) -> None:

@@ -9,12 +9,14 @@ from typing import Any
 
 from sqlalchemy import (
     BigInteger,
+    Interval,
     case,
     cast,
     delete,
     func,
     literal,
     null,
+    or_,
     select,
     union_all,
     update,
@@ -279,23 +281,40 @@ async def claim_unposted_audit_events(
     session: AsyncSession,
     *,
     limit: int = OUTBOX_BATCH_SIZE,
+    lease_seconds: int = 120,
 ) -> list[tuple[AuditEvent, int | None, int | None]]:
-    """Lock and return the oldest unposted ``AuditEvent`` rows with resolved user IDs.
+    """Lease and return the oldest unposted ``AuditEvent`` rows with resolved user IDs.
 
-    Uses ``FOR UPDATE SKIP LOCKED`` on ``audit_events`` (without an outer join on
-    the locked query, which PostgreSQL rejects), then resolves any missing user
-    IDs from ``economy_accounts`` in a single batched lookup.
+    Atomically sets ``outbox_claimed_until = now() + lease`` in a single
+    ``UPDATE ... WHERE id IN (SELECT ... FOR UPDATE SKIP LOCKED) RETURNING``
+    statement so committing the claim holds a lease across Discord HTTP sends
+    without keeping a database transaction open.
     """
-    stmt = (
-        select(AuditEvent)
-        .where(AuditEvent.posted_at.is_(None))
+    claim_ids = (
+        select(AuditEvent.id)
+        .where(
+            AuditEvent.posted_at.is_(None),
+            or_(
+                AuditEvent.outbox_claimed_until.is_(None),
+                AuditEvent.outbox_claimed_until < func.now(),
+            ),
+        )
         .order_by(AuditEvent.created_at.asc(), AuditEvent.id.asc())
         .limit(limit)
         .with_for_update(skip_locked=True)
     )
+    stmt = (
+        update(AuditEvent)
+        .where(AuditEvent.id.in_(claim_ids))
+        .values(
+            outbox_claimed_until=func.now() + cast(timedelta(seconds=lease_seconds), Interval),
+        )
+        .returning(AuditEvent)
+    )
     events = list((await session.execute(stmt)).scalars().all())
     if not events:
         return []
+    events.sort(key=lambda ev: (ev.created_at, ev.id))
 
     acct_ids: set[uuid.UUID] = set()
     for ev in events:
@@ -339,7 +358,9 @@ async def mark_audit_events_posted(
         return 0
     when = posted_at or datetime.now(UTC)
     result = await session.execute(
-        update(AuditEvent).where(AuditEvent.id.in_(ids)).values(posted_at=when)
+        update(AuditEvent)
+        .where(AuditEvent.id.in_(ids))
+        .values(posted_at=when, outbox_claimed_until=None)
     )
     return int(result.rowcount or 0)
 

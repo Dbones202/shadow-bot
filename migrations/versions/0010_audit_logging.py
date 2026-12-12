@@ -111,6 +111,10 @@ def upgrade() -> None:
     op.add_column("audit_events", sa.Column("actor_user_id", sa.BigInteger(), nullable=True))
     op.add_column("audit_events", sa.Column("subject_user_id", sa.BigInteger(), nullable=True))
     op.add_column("audit_events", sa.Column("posted_at", sa.DateTime(timezone=True), nullable=True))
+    op.add_column(
+        "audit_events",
+        sa.Column("outbox_claimed_until", sa.DateTime(timezone=True), nullable=True),
+    )
 
     op.create_index("ix_audit_events_actor_user_id", "audit_events", ["actor_user_id"])
     op.create_index("ix_audit_events_subject_user_id", "audit_events", ["subject_user_id"])
@@ -146,6 +150,7 @@ def downgrade() -> None:
     op.drop_index("ix_audit_events_unposted", table_name="audit_events")
     op.drop_index("ix_audit_events_subject_user_id", table_name="audit_events")
     op.drop_index("ix_audit_events_actor_user_id", table_name="audit_events")
+    op.drop_column("audit_events", "outbox_claimed_until")
     op.drop_column("audit_events", "posted_at")
     op.drop_column("audit_events", "subject_user_id")
     op.drop_column("audit_events", "actor_user_id")

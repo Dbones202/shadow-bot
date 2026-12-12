@@ -52,6 +52,7 @@ def _bot_channel_perm_errors(
     channel: discord.TextChannel,
     *,
     require_embed: bool = True,
+    require_attach_files: bool = True,
 ) -> list[str]:
     me = guild.me
     if me is None:
@@ -64,6 +65,8 @@ def _bot_channel_perm_errors(
         missing.append("Send Messages")
     if require_embed and not perms.embed_links:
         missing.append("Embed Links")
+    if require_attach_files and not perms.attach_files:
+        missing.append("Attach Files")
     return missing
 
 
@@ -557,7 +560,10 @@ class LoggingCog(commands.Cog):
         }
         if guild.me is not None:
             overwrites[guild.me] = discord.PermissionOverwrite(
-                view_channel=True, send_messages=True, embed_links=True
+                view_channel=True,
+                send_messages=True,
+                embed_links=True,
+                attach_files=True,
             )
         if guild.owner is not None:
             overwrites[guild.owner] = discord.PermissionOverwrite(view_channel=True)
@@ -748,7 +754,9 @@ class LoggingCog(commands.Cog):
         assert interaction.guild is not None and interaction.guild_id is not None
 
         if channel is not None:
-            missing = _bot_channel_perm_errors(interaction.guild, channel, require_embed=False)
+            missing = _bot_channel_perm_errors(
+                interaction.guild, channel, require_embed=False, require_attach_files=False
+            )
             if missing:
                 await interaction.response.send_message(
                     f"I cannot post to {channel.mention} — missing permissions: "
