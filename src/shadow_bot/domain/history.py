@@ -359,6 +359,18 @@ def format_audit_line(row: AuditRow, style: CurrencyStyle) -> str:
         issue = str(row.details.get("issue") or "")
         issue_note = f" · {issue[:120]}" if issue else ""
         body = f"**Media issue reported** · {actor} · **{title}**{issue_note}"
+    elif row.event_type == "store_purchase":
+        item_name = str(row.details.get("item_name") or "item")
+        qty = _int_detail(row.details, "quantity") or 1
+        cost = _int_detail(row.details, "total_cost")
+        item_desc = f"{qty}× {item_name}" if qty > 1 else item_name
+        cost_text = f" · {format_money(cost, style)}" if cost is not None else ""
+        body = f"**Store purchase** · {actor} · {item_desc}{cost_text}"
+    elif row.event_type == "store_use":
+        item_name = str(row.details.get("item_name") or "item")
+        qty = _int_detail(row.details, "quantity") or 1
+        item_desc = f"{qty}× {item_name}" if qty > 1 else item_name
+        body = f"**Store item used** · {actor} · {item_desc}"
     else:
         label = row.event_type.replace("_", " ").title()
         status = "ok" if row.succeeded else "denied"

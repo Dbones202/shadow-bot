@@ -7,7 +7,18 @@ from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from sqlalchemy import BigInteger, cast, delete, func, literal, null, select, union_all, update
+from sqlalchemy import (
+    BigInteger,
+    case,
+    cast,
+    delete,
+    func,
+    literal,
+    null,
+    select,
+    union_all,
+    update,
+)
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -381,7 +392,12 @@ async def search_unified_audit(
     if include_bot_actions:
         actor_acct = aliased(EconomyAccount)
         subject_acct = aliased(EconomyAccount)
-        resolved_actor = func.coalesce(AuditEvent.actor_user_id, actor_acct.user_id)
+        raw_meta_actor = AuditEvent.details["actor_user_id"].astext
+        meta_actor = case(
+            (raw_meta_actor.op("~")(r"^[0-9]+$"), cast(raw_meta_actor, BigInteger)),
+            else_=cast(null(), BigInteger),
+        )
+        resolved_actor = func.coalesce(AuditEvent.actor_user_id, actor_acct.user_id, meta_actor)
         resolved_subject = func.coalesce(AuditEvent.subject_user_id, subject_acct.user_id)
 
         audit_filters = [

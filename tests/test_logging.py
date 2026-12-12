@@ -815,3 +815,135 @@ async def test_logging_setters_lock_settings_row_for_update() -> None:
     assert row is fake_row
     select_stmt = executed_stmts[-1]
     assert "FOR UPDATE" in str(select_stmt)
+
+
+def test_store_audit_event_types_and_renderers() -> None:
+    from shadow_bot.domain.amounts import CurrencyStyle
+    from shadow_bot.domain.history import AuditRow, format_audit_line
+    from shadow_bot.domain.logging import category_for_event_type
+
+    assert category_for_event_type("store_purchase") is LogCategory.BOT_ACTIONS
+    assert category_for_event_type("store_use") is LogCategory.BOT_ACTIONS
+
+    style = CurrencyStyle(symbol="$", singular="coin", plural="coins")
+    buy_line = format_audit_line(
+        AuditRow(
+            event_type="store_purchase",
+            succeeded=True,
+            details={"item_name": "VIP Pass", "quantity": 2, "total_cost": 500},
+            created_at=NOW,
+            actor_user_id=42,
+            subject_user_id=42,
+        ),
+        style,
+    )
+    assert "Store purchase" in buy_line
+    assert "<@42>" in buy_line
+    assert "2× VIP Pass" in buy_line
+    assert "500" in buy_line
+
+    use_line = format_audit_line(
+        AuditRow(
+            event_type="store_use",
+            succeeded=True,
+            details={"item_name": "VIP Pass", "quantity": 1, "effect_type": "grant_role"},
+            created_at=NOW,
+            actor_user_id=42,
+            subject_user_id=42,
+        ),
+        style,
+    )
+    assert "Store item used" in use_line
+    assert "<@42>" in use_line
+    assert "VIP Pass" in use_line
+
+
+@pytest.mark.asyncio
+async def test_store_purchase_and_consume_record_bot_audit_events() -> None:
+    from shadow_bot.db import store as store_db
+
+    item_id = uuid.uuid4()
+    account = SimpleNamespace(id=uuid.uuid4(), cash=1000)
+    item = SimpleNamespace(
+        id=item_id,
+        guild_id=100,
+        name="Banner",
+        price=100,
+        stock=5,
+        enabled=True,
+        effect_type="announce",
+        effect_data={"message": "hi"},
+    )
+    inv = SimpleNamespace(account_id=account.id, item_id=item_id, quantity=2)
+
+    buy_results = [
+        SimpleNamespace(scalar_one_or_none=lambda: item),
+        SimpleNamespace(scalar_one_or_none=lambda: inv),
+    ]
+    buy_session = SimpleNamespace(
+        execute=AsyncMock(side_effect=buy_results),
+        add=MagicMock(),
+    )
+    audit_mock = AsyncMock()
+    with (
+        patch("shadow_bot.db.store.get_or_create_account", AsyncMock(return_value=account)),
+        patch("shadow_bot.db.store.record_bot_audit_event", audit_mock),
+    ):
+        await store_db.purchase(buy_session, 100, 42, item_id, 1)  # type: ignore[arg-type]
+
+    audit_mock.assert_awaited_once()
+    assert audit_mock.await_args.args[0] is buy_session
+    assert audit_mock.await_args.kwargs["event_type"] == "store_purchase"
+    assert audit_mock.await_args.kwargs["actor_user_id"] == 42
+
+    use_results = [
+        SimpleNamespace(scalar_one_or_none=lambda: item),
+        SimpleNamespace(scalar_one_or_none=lambda: inv),
+    ]
+    use_session = SimpleNamespace(
+        execute=AsyncMock(side_effect=use_results),
+        add=MagicMock(),
+        delete=AsyncMock(),
+    )
+    audit_mock.reset_mock()
+    with (
+        patch("shadow_bot.db.store.get_or_create_account", AsyncMock(return_value=account)),
+        patch("shadow_bot.db.store.record_bot_audit_event", audit_mock),
+    ):
+        await store_db.consume_item(use_session, 100, 42, item_id)  # type: ignore[arg-type]
+
+    audit_mock.assert_awaited_once()
+    assert audit_mock.await_args.args[0] is use_session
+    assert audit_mock.await_args.kwargs["event_type"] == "store_use"
+    assert audit_mock.await_args.kwargs["actor_user_id"] == 42
+
+
+@pytest.mark.asyncio
+async def test_search_unified_audit_actor_filter_includes_metadata_fallback_sql() -> None:
+    from sqlalchemy.dialects import postgresql
+
+    from shadow_bot.db import logging as logging_db
+
+    captured: list[object] = []
+
+    class _ZeroCount:
+        def scalar_one(self) -> int:
+            return 0
+
+    async def _fake_execute(stmt: object) -> _ZeroCount:
+        captured.append(stmt)
+        return _ZeroCount()
+
+    fake_session = SimpleNamespace(execute=AsyncMock(side_effect=_fake_execute))
+    entries, total = await logging_db.search_unified_audit(
+        fake_session,  # type: ignore[arg-type]
+        100,
+        category="bot_actions",
+        actor_user_id=42,
+    )
+    assert entries == []
+    assert total == 0
+    compiled = str(captured[0].compile(dialect=postgresql.dialect()))  # type: ignore[union-attr]
+    assert "actor_user_id" in compiled
+    assert "coalesce" in compiled.lower()
+    assert "metadata ->>" in compiled.lower()

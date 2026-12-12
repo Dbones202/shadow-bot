@@ -383,3 +383,79 @@ async def test_concurrent_logging_setters_do_not_lose_updates(sessions) -> None:
         assert settings.category_channels["members"] == 111
         assert settings.category_channels["messages"] == 222
         assert set(settings.ignored_channel_ids) == {333, 444}
+
+
+async def test_search_unified_audit_actor_filter_matches_metadata_fallback(sessions) -> None:
+    now = datetime(2026, 12, 11, 18, 0, tzinfo=UTC)
+    async with sessions.begin() as session:
+        session.add_all(
+            [
+                AuditEvent(
+                    guild_id=GUILD,
+                    actor_account_id=None,
+                    actor_user_id=None,
+                    event_type="currency_created",
+                    succeeded=True,
+                    details={"actor_user_id": str(OWNER), "amount": 50},
+                    created_at=now - timedelta(minutes=5),
+                ),
+                AuditEvent(
+                    guild_id=GUILD,
+                    actor_account_id=None,
+                    actor_user_id=None,
+                    event_type="currency_created",
+                    succeeded=True,
+                    details={"actor_user_id": "not-a-number", "amount": 10},
+                    created_at=now - timedelta(minutes=4),
+                ),
+            ]
+        )
+
+    async with sessions() as session:
+        entries, total = await logging_db.search_unified_audit(
+            session, GUILD, category="bot_actions", actor_user_id=OWNER, days=7, now_utc=now
+        )
+        assert total == 1
+        assert entries[0].actor_user_id == OWNER
+        assert entries[0].details["amount"] == 50
+
+
+async def test_store_purchase_and_use_create_bot_action_audit_events(sessions) -> None:
+    from shadow_bot.db import store as store_db
+
+    async with sessions.begin() as session:
+        await economy.grant_currency(
+            session, GUILD, actor_id=OWNER, target_id=ALICE, amount=500, destination="cash"
+        )
+        item = await store_db.create_item(
+            session,
+            GUILD,
+            name="Megaphone",
+            description="Announce something",
+            price=100,
+            stock=5,
+            created_by=OWNER,
+            effect_type="announce",
+            effect_data={"message": "{user} says hi"},
+        )
+        await session.flush()
+        await store_db.purchase(session, GUILD, ALICE, item.id, 1)
+        await store_db.consume_item(session, GUILD, ALICE, item.id, quantity=1)
+
+    async with sessions() as session:
+        rows = (
+            (
+                await session.execute(
+                    select(AuditEvent)
+                    .where(
+                        AuditEvent.guild_id == GUILD,
+                        AuditEvent.event_type.in_(["store_purchase", "store_use"]),
+                    )
+                    .order_by(AuditEvent.event_type.asc())
+                )
+            )
+            .scalars()
+            .all()
+        )
+        assert [r.event_type for r in rows] == ["store_purchase", "store_use"]
+        assert all(r.actor_user_id == ALICE and r.posted_at is None for r in rows)

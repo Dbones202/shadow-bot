@@ -17,6 +17,7 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from shadow_bot.db.economy import get_or_create_account
+from shadow_bot.db.logging import record_bot_audit_event
 from shadow_bot.db.models import EconomyAccount, InventoryItem, LedgerEntry, StoreItem
 from shadow_bot.domain.store import (
     EffectType,
@@ -209,6 +210,19 @@ async def purchase(
             details={"item_id": str(item.id), "item_name": item.name, "quantity": quantity},
         )
     )
+    await record_bot_audit_event(
+        session,
+        guild_id,
+        event_type="store_purchase",
+        actor_user_id=user_id,
+        subject_user_id=user_id,
+        details={
+            "item_id": str(item.id),
+            "item_name": item.name,
+            "quantity": quantity,
+            "total_cost": result.total_cost,
+        },
+    )
     return account, item, existing
 
 
@@ -285,6 +299,19 @@ async def consume_item(
                 "quantity": quantity,
             },
         )
+    )
+    await record_bot_audit_event(
+        session,
+        guild_id,
+        event_type="store_use",
+        actor_user_id=user_id,
+        subject_user_id=user_id,
+        details={
+            "item_id": str(item.id),
+            "item_name": item.name,
+            "effect_type": item.effect_type,
+            "quantity": quantity,
+        },
     )
     return account, item, remaining, correlation_id
 
