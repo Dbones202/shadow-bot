@@ -775,6 +775,7 @@ class TicketSettings(TimestampMixin, Base):
         Boolean, default=True, server_default=text("true"), nullable=False
     )
     transcript_channel_id: Mapped[int | None] = mapped_column(BigInteger)
+    setup_transcript_channel_id: Mapped[int | None] = mapped_column(BigInteger)
     dm_transcript_to_opener: Mapped[bool] = mapped_column(
         Boolean, default=False, server_default=text("false"), nullable=False
     )
@@ -842,6 +843,7 @@ class TicketType(TimestampMixin, Base):
     inactivity_close_hours: Mapped[int | None] = mapped_column(Integer)
     transcripts_enabled: Mapped[bool | None] = mapped_column(Boolean)
     transcript_channel_id: Mapped[int | None] = mapped_column(BigInteger)
+    setup_transcript_channel_id: Mapped[int | None] = mapped_column(BigInteger)
     dm_transcript_to_opener: Mapped[bool | None] = mapped_column(Boolean)
     welcome_message: Mapped[str | None] = mapped_column(String(1000))
 
@@ -912,3 +914,4 @@ class Ticket(Base):
     closed_by_user_id: Mapped[int | None] = mapped_column(BigInteger)
     close_reason: Mapped[str | None] = mapped_column(Text)
     transcript_message_url: Mapped[str | None] = mapped_column(String(512))
+    close_claimed_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))

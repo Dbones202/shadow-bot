@@ -22,7 +22,13 @@ TICKET_RETENTION_DAYS = 365
 ACTIVITY_THROTTLE_SECONDS = 60.0
 RECOVERY_INTERVAL_MINUTES = 5
 INACTIVITY_WARN_FRACTION = 0.75
+CLOSE_CLAIM_LEASE_SECONDS = 120
+CHANNEL_CREATE_TIMEOUT_SECONDS = 15.0
+CATEGORY_MAX_CHANNELS = 50
+MAX_ADDED_MEMBERS_PER_TICKET = 10
 TRANSCRIPT_MAX_BYTES = 7_500_000  # Safely under Discord's 8 MiB standard upload limit.
+TRANSCRIPT_FILESIZE_SAFETY_MARGIN = 512 * 1024  # 512 KiB safety margin under guild.filesize_limit.
+TRANSCRIPT_MAX_FILES_PER_MESSAGE = 10
 
 # Field limits.
 TYPE_KEY_MIN_LENGTH = 2
@@ -33,6 +39,7 @@ WELCOME_MESSAGE_MAX_LENGTH = 1000
 CLOSE_REASON_MAX_LENGTH = 500
 PANEL_MAX_BUTTONS = 5
 PANEL_MAX_SELECT_OPTIONS = 25
+PANEL_MAX_SELECTS_PER_MESSAGE = 5
 
 # Built-in rule defaults (spec section 4).
 DEFAULT_MAX_OPEN_PER_USER = 1
@@ -71,6 +78,10 @@ class InactivityAction(StrEnum):
 
 class TicketValidationError(ValueError):
     """Raised when a ticket type key, label, or rule value is invalid."""
+
+
+class TicketMemberLimitError(TicketValidationError):
+    """Raised when a ticket already has the maximum number of added members."""
 
 
 RULE_NAMES: tuple[str, ...] = (
@@ -580,7 +591,54 @@ def _fmt_utc(dt: datetime | None) -> str:
     return aware.strftime("%Y-%m-%d %H:%M:%S UTC")
 
 
-def render_transcript(
+def compute_transcript_part_limit(guild_filesize_limit: int | None) -> int:
+    """Compute a safe per-file byte ceiling under ``guild.filesize_limit``."""
+    if not isinstance(guild_filesize_limit, int) or guild_filesize_limit <= 0:
+        return TRANSCRIPT_MAX_BYTES
+    margin = min(TRANSCRIPT_FILESIZE_SAFETY_MARGIN, max(256, guild_filesize_limit // 8))
+    return max(1024, guild_filesize_limit - margin)
+
+
+def _format_transcript_entry(msg: TranscriptMessage) -> str:
+    ts = _fmt_utc(msg.created_at)
+    body = msg.content.replace("\r\n", "\n") if msg.content else ""
+    lines = [
+        f"[{ts}] {msg.author_name} ({msg.author_id}): {body}"
+        if body
+        else f"[{ts}] {msg.author_name} ({msg.author_id}):"
+    ]
+    for att in msg.attachments:
+        lines.append(f"  [attachment] {att.filename} ({format_file_size(att.size)})")
+    for title in msg.embed_titles:
+        if title:
+            lines.append(f"  [embed] {title}")
+    return "\n".join(lines) + "\n"
+
+
+def _split_utf8_text(text: str, max_bytes: int) -> list[str]:
+    """Split ``text`` into UTF-8 chunks each <= ``max_bytes`` without dropping characters."""
+    if max_bytes <= 0:
+        raise ValueError("max_bytes must be positive")
+    chunks: list[str] = []
+    encoded = text.encode("utf-8")
+    start = 0
+    total = len(encoded)
+    while start < total:
+        end = min(start + max_bytes, total)
+        # Back up to a valid UTF-8 character boundary if we landed on a continuation byte.
+        while end > start and end < total and (encoded[end] & 0xC0) == 0x80:
+            end -= 1
+        if end == start:
+            # Edge case: max_bytes < 4 and multi-byte char; advance to end of this character.
+            end = start + 1
+            while end < total and (encoded[end] & 0xC0) == 0x80:
+                end += 1
+        chunks.append(encoded[start:end].decode("utf-8"))
+        start = end
+    return chunks
+
+
+def render_transcript_parts(
     *,
     ticket_name: str,
     type_label: str,
@@ -592,11 +650,12 @@ def render_transcript(
     reason: str | None,
     messages: list[TranscriptMessage],
     max_bytes: int = TRANSCRIPT_MAX_BYTES,
-) -> str:
-    """Render a plain-text UTF-8 transcript (Q4, Q5).
+    message_content_unavailable: bool = False,
+) -> list[str]:
+    """Render a complete UTF-8 transcript split across 1+ parts, never truncating messages.
 
     Attachments are listed by filename and size only; no CDN URLs are emitted.
-    Output is capped to ``max_bytes`` UTF-8 bytes so Discord never rejects the file.
+    Every returned part is at most ``max_bytes`` UTF-8 bytes.
     """
     header_lines = [
         f"Ticket Transcript: #{ticket_name}",
@@ -608,53 +667,166 @@ def render_transcript(
         f"Closed at: {_fmt_utc(closed_at)}",
         f"Reason: {reason or '(none)'}",
         f"Messages: {len(messages)}",
-        "=" * 60,
-        "",
     ]
+    if message_content_unavailable:
+        header_lines.append("Note: message content unavailable (intent disabled)")
+    header_lines.extend(["=" * 60, ""])
+    header = "\n".join(header_lines)
+
+    if not messages:
+        full_empty = header + "(No messages in this ticket.)\n"
+        if len(full_empty.encode("utf-8")) <= max_bytes:
+            return [full_empty]
+        return _split_utf8_text(full_empty, max_bytes)
+
+    parts: list[str] = []
+    current_chunks: list[str] = []
+    current_bytes = 0
+
+    def _start_new_part(part_index: int) -> None:
+        nonlocal current_chunks, current_bytes
+        if part_index == 1:
+            prefix = header
+        else:
+            prefix = f"Ticket Transcript: #{ticket_name} (Part {part_index})\n" + "=" * 60 + "\n"
+        prefix_bytes = len(prefix.encode("utf-8"))
+        if prefix_bytes >= max_bytes:
+            # Degenerate tiny max_bytes: emit header split cleanly first.
+            for piece in _split_utf8_text(prefix, max_bytes):
+                parts.append(piece)
+            current_chunks = []
+            current_bytes = 0
+        else:
+            current_chunks = [prefix]
+            current_bytes = prefix_bytes
+
+    def _flush_part() -> None:
+        nonlocal current_chunks, current_bytes
+        if current_chunks:
+            parts.append("".join(current_chunks))
+            current_chunks = []
+            current_bytes = 0
+
+    _start_new_part(1)
+
+    for msg in messages:
+        entry = _format_transcript_entry(msg)
+        entry_bytes = len(entry.encode("utf-8"))
+
+        if current_bytes + entry_bytes <= max_bytes:
+            current_chunks.append(entry)
+            current_bytes += entry_bytes
+            continue
+
+        # Start a fresh part if the current one already has content.
+        if current_chunks:
+            _flush_part()
+            _start_new_part(len(parts) + 1)
+
+        if current_bytes + entry_bytes <= max_bytes:
+            current_chunks.append(entry)
+            current_bytes += entry_bytes
+            continue
+
+        # Single message exceeds a part's remaining capacity: split at UTF-8 boundaries.
+        remaining_text = entry
+        while remaining_text:
+            avail = max_bytes - current_bytes
+            if avail <= 0:
+                _flush_part()
+                _start_new_part(len(parts) + 1)
+                avail = max_bytes - current_bytes
+            pieces = _split_utf8_text(remaining_text, avail)
+            first = pieces[0]
+            current_chunks.append(first)
+            current_bytes += len(first.encode("utf-8"))
+            remaining_text = "".join(pieces[1:])
+            if remaining_text:
+                _flush_part()
+                _start_new_part(len(parts) + 1)
+
+    _flush_part()
+    return parts
+
+
+def render_transcript(
+    *,
+    ticket_name: str,
+    type_label: str,
+    guild_name: str,
+    opener_label: str,
+    closer_label: str,
+    opened_at: datetime,
+    closed_at: datetime,
+    reason: str | None,
+    messages: list[TranscriptMessage],
+    message_content_unavailable: bool = False,
+) -> str:
+    """Render a complete single-string plain-text UTF-8 transcript (no truncation)."""
+    header_lines = [
+        f"Ticket Transcript: #{ticket_name}",
+        f"Server: {guild_name}",
+        f"Type: {type_label}",
+        f"Opened by: {opener_label}",
+        f"Closed by: {closer_label}",
+        f"Opened at: {_fmt_utc(opened_at)}",
+        f"Closed at: {_fmt_utc(closed_at)}",
+        f"Reason: {reason or '(none)'}",
+        f"Messages: {len(messages)}",
+    ]
+    if message_content_unavailable:
+        header_lines.append("Note: message content unavailable (intent disabled)")
+    header_lines.extend(["=" * 60, ""])
     header = "\n".join(header_lines)
 
     if not messages:
         return header + "(No messages in this ticket.)\n"
 
-    truncation_notice = "\n... [Transcript truncated to fit Discord file size limit] ...\n"
-    notice_bytes = len(truncation_notice.encode("utf-8"))
-
-    chunks: list[str] = [header]
-    used_bytes = len(header.encode("utf-8"))
-    truncated = False
-
+    chunks = [header]
     for msg in messages:
-        ts = _fmt_utc(msg.created_at)
-        body = msg.content.replace("\r\n", "\n") if msg.content else ""
-        lines = [
-            f"[{ts}] {msg.author_name} ({msg.author_id}): {body}"
-            if body
-            else f"[{ts}] {msg.author_name} ({msg.author_id}):"
-        ]
-        for att in msg.attachments:
-            lines.append(f"  [attachment] {att.filename} ({format_file_size(att.size)})")
-        for title in msg.embed_titles:
-            if title:
-                lines.append(f"  [embed] {title}")
-        entry = "\n".join(lines) + "\n"
-        entry_bytes = len(entry.encode("utf-8"))
-
-        if used_bytes + entry_bytes + notice_bytes > max_bytes:
-            # If even a single huge message overflows, include as much of it as fits.
-            remaining = max_bytes - used_bytes - notice_bytes
-            if remaining > 0:
-                encoded = entry.encode("utf-8")[:remaining]
-                chunks.append(encoded.decode("utf-8", errors="ignore"))
-            chunks.append(truncation_notice)
-            truncated = True
-            break
-
-        chunks.append(entry)
-        used_bytes += entry_bytes
-
-    if not truncated:
-        return "".join(chunks)
+        chunks.append(_format_transcript_entry(msg))
     return "".join(chunks)
+
+
+def format_panel_description(
+    type_entries: list[tuple[str | None, str, str]],
+    *,
+    max_length: int = EMBED_DESCRIPTION_LIMIT,
+) -> str:
+    """Build a Discord-safe panel embed description budgeted to ``max_length`` characters."""
+    intro = "Need help? Use the controls below to open a private support channel.\n\n"
+    if not type_entries:
+        return intro.strip()
+
+    budget = max_length - len(intro)
+    # First try with full descriptions; if over budget, shrink per-type descriptions proportionally.
+    lines: list[str] = []
+    for emoji, label, desc in type_entries:
+        prefix = f"{emoji} " if emoji else ""
+        desc_part = f" — {desc}" if desc else ""
+        lines.append(f"• {prefix}**{label}**{desc_part}")
+
+    body = "\n".join(lines)
+    if len(body) <= budget:
+        return intro + body
+
+    # Tighter budget: cap each description to fit all types where possible.
+    per_item_budget = max(20, (budget // len(type_entries)) - 1)
+    compact_lines: list[str] = []
+    for emoji, label, desc in type_entries:
+        prefix = f"{emoji} " if emoji else ""
+        head = f"• {prefix}**{label}**"
+        if desc and len(head) + 4 < per_item_budget:
+            avail_desc = per_item_budget - len(head) - 3
+            compact_lines.append(f"{head} — {truncate_text(desc, avail_desc)}")
+        else:
+            compact_lines.append(truncate_text(head, per_item_budget))
+
+    compact_body = "\n".join(compact_lines)
+    if len(compact_body) <= budget:
+        return intro + compact_body
+
+    return truncate_text(intro + compact_body, max_length)
 
 
 def build_transcript_summary_spec(
@@ -669,6 +841,8 @@ def build_transcript_summary_spec(
     reason: str | None,
     message_count: int,
     auto_closed: bool = False,
+    part_count: int = 1,
+    message_content_unavailable: bool = False,
 ) -> TranscriptSummarySpec:
     """Build a Discord-safe summary embed spec for a closed ticket (Q5)."""
     opener_text = f"<@{opener_user_id}>" if opener_user_id is not None else "Unknown"
@@ -688,12 +862,23 @@ def build_transcript_summary_spec(
         ("Opened", relative_timestamp(opened_at), True),
         ("Closed", relative_timestamp(closed_at), True),
     ]
+    if part_count > 1:
+        fields.append(("Transcript parts", str(part_count), True))
+    if message_content_unavailable:
+        fields.append(
+            ("Note", "Message content unavailable (message-content intent disabled).", False)
+        )
     if reason:
         fields.append(("Reason", truncate_text(reason, EMBED_FIELD_LIMIT), False))
 
     title = truncate_text(f"Ticket Closed — #{ticket_name}", 256)
+    file_desc = (
+        f"attached across **{part_count}** `.txt` parts"
+        if part_count > 1
+        else "attached as a `.txt` file"
+    )
     description = truncate_text(
-        f"Transcript for **#{ticket_name}** ({type_label}) is attached as a `.txt` file.",
+        f"Transcript for **#{ticket_name}** ({type_label}) is {file_desc}.",
         EMBED_DESCRIPTION_LIMIT,
     )
     return TranscriptSummarySpec(

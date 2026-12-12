@@ -144,6 +144,13 @@ class PermissionsCog(commands.Cog):
             await interaction.response.send_message(str(exc), ephemeral=True)
             return
 
+        if cap is Capability.MANAGE_TICKETS and interaction.guild is not None:
+            tickets_service = getattr(self.bot, "tickets", None)
+            if tickets_service is not None:
+                await tickets_service.sync_setup_transcript_channel_role(
+                    interaction.guild, role, granted=True
+                )
+
         embed = discord.Embed(
             title="Capability granted",
             description=f"{role.mention} now holds **{CAPABILITY_LABELS[cap]}**.",
@@ -199,6 +206,13 @@ class PermissionsCog(commands.Cog):
                 ephemeral=True,
             )
             return
+
+        if cap is Capability.MANAGE_TICKETS and interaction.guild is not None:
+            tickets_service = getattr(self.bot, "tickets", None)
+            if tickets_service is not None:
+                await tickets_service.sync_setup_transcript_channel_role(
+                    interaction.guild, role, granted=False
+                )
 
         await interaction.response.send_message(
             f"Revoked **{CAPABILITY_LABELS[cap]}** from {role.mention}.",

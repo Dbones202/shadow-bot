@@ -36,6 +36,7 @@ def upgrade() -> None:
             "transcripts_enabled", sa.Boolean(), nullable=False, server_default=sa.text("true")
         ),
         sa.Column("transcript_channel_id", sa.BigInteger(), nullable=True),
+        sa.Column("setup_transcript_channel_id", sa.BigInteger(), nullable=True),
         sa.Column(
             "dm_transcript_to_opener",
             sa.Boolean(),
@@ -98,6 +99,7 @@ def upgrade() -> None:
         sa.Column("inactivity_close_hours", sa.Integer(), nullable=True),
         sa.Column("transcripts_enabled", sa.Boolean(), nullable=True),
         sa.Column("transcript_channel_id", sa.BigInteger(), nullable=True),
+        sa.Column("setup_transcript_channel_id", sa.BigInteger(), nullable=True),
         sa.Column("dm_transcript_to_opener", sa.Boolean(), nullable=True),
         sa.Column("welcome_message", sa.String(1000), nullable=True),
         sa.Column(
@@ -172,6 +174,7 @@ def upgrade() -> None:
         sa.Column("closed_by_user_id", sa.BigInteger(), nullable=True),
         sa.Column("close_reason", sa.Text(), nullable=True),
         sa.Column("transcript_message_url", sa.String(512), nullable=True),
+        sa.Column("close_claimed_until", sa.DateTime(timezone=True), nullable=True),
         sa.UniqueConstraint("type_id", "number", name="uq_tickets_type_number"),
         sa.CheckConstraint("number > 0", name="ck_tickets_number_positive"),
         sa.CheckConstraint(

@@ -30,18 +30,25 @@ from shadow_bot.domain.tickets import (
     DEFAULT_STARTER_TYPE_LABEL,
     PANEL_MAX_BUTTONS,
     PANEL_MAX_SELECT_OPTIONS,
+    PANEL_MAX_SELECTS_PER_MESSAGE,
     RECOVERY_INTERVAL_MINUTES,
     RULE_NAMES,
     TicketStatus,
     TicketValidationError,
     can_close_ticket,
+    format_panel_description,
     parse_rule_value,
     resolve_rules,
     validate_type_description,
     validate_type_key,
     validate_type_label,
 )
-from shadow_bot.services.tickets import TicketService, bot_category_perm_errors
+from shadow_bot.services.tickets import (
+    TicketService,
+    bot_category_perm_errors,
+    unmentionable_manage_roles,
+    validate_transcript_channel,
+)
 
 if TYPE_CHECKING:
     from shadow_bot.bot import EconomyBot
@@ -65,9 +72,12 @@ ROLE_ACTION_CHOICES = [
 # --- Persistent DynamicItem UI (survives restarts) ---------------------------
 
 
+_UUID_PATTERN = r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
+
+
 class TicketOpenButton(
     discord.ui.DynamicItem[discord.ui.Button],
-    template=r"ticket:open:(?P<type_id>[0-9a-fA-F-]{36})",
+    template=rf"^ticket:open:(?P<type_id>{_UUID_PATTERN})$",
 ):
     """Persistent button on the 'Open a ticket' panel."""
 
@@ -115,7 +125,7 @@ class TicketOpenButton(
 
 class TicketOpenSelect(
     discord.ui.DynamicItem[discord.ui.Select],
-    template=r"ticket:select:(?P<guild_id>\d+)",
+    template=r"^ticket:select:(?P<guild_id>\d+)(?::(?P<page>\d+))?$",
 ):
     """Persistent select menu on the 'Open a ticket' panel when >5 types are enabled."""
 
@@ -123,16 +133,23 @@ class TicketOpenSelect(
         self,
         guild_id: int,
         options: list[discord.SelectOption] | None = None,
+        *,
+        page: int | None = None,
+        placeholder: str | None = None,
     ) -> None:
+        custom_id = (
+            f"ticket:select:{guild_id}" if page is None else f"ticket:select:{guild_id}:{page}"
+        )
         select = discord.ui.Select(
-            placeholder="Choose a ticket type to open…",
+            placeholder=placeholder or "Choose a ticket type to open…",
             min_values=1,
             max_values=1,
             options=options or [discord.SelectOption(label="Loading…", value="0")],
-            custom_id=f"ticket:select:{guild_id}",
+            custom_id=custom_id,
         )
         super().__init__(select)
         self.guild_id = guild_id
+        self.page = page
 
     @classmethod
     async def from_custom_id(
@@ -142,11 +159,18 @@ class TicketOpenSelect(
         match: re.Match[str],
         /,
     ) -> TicketOpenSelect:
-        instance = cls(int(match["guild_id"]))
+        raw_page = match.groupdict().get("page")
+        page = int(raw_page) if raw_page is not None else None
+        instance = cls(int(match["guild_id"]), page=page)
         instance._item = item
         return instance
 
     async def callback(self, interaction: discord.Interaction) -> None:
+        if interaction.guild_id != self.guild_id:
+            await interaction.response.send_message(
+                "This ticket panel belongs to a different server.", ephemeral=True
+            )
+            return
         cog = interaction.client.get_cog("TicketsCog")
         if not isinstance(cog, TicketsCog):
             await interaction.response.send_message(
@@ -169,7 +193,7 @@ class TicketOpenSelect(
 
 class TicketCloseButton(
     discord.ui.DynamicItem[discord.ui.Button],
-    template=r"ticket:close:(?P<ticket_id>[0-9a-fA-F-]{36})",
+    template=rf"^ticket:close:(?P<ticket_id>{_UUID_PATTERN})$",
 ):
     """Persistent Close button on a ticket's welcome message."""
 
@@ -214,28 +238,55 @@ class TicketWelcomeView(discord.ui.View):
 class TicketPanelView(discord.ui.View):
     """Persistent view attached to the 'Open a ticket' panel."""
 
-    def __init__(self, guild_id: int, enabled_types: list[TicketType]) -> None:
+    def __init__(
+        self,
+        guild_id: int,
+        enabled_types: list[TicketType],
+        *,
+        page_offset: int = 0,
+    ) -> None:
         super().__init__(timeout=None)
-        if len(enabled_types) <= PANEL_MAX_BUTTONS:
+        if len(enabled_types) <= PANEL_MAX_BUTTONS and page_offset == 0:
             for tt in enabled_types:
                 self.add_item(TicketOpenButton(tt.id, label=tt.label, emoji=tt.emoji))
         else:
-            options: list[discord.SelectOption] = []
-            for tt in enabled_types[:PANEL_MAX_SELECT_OPTIONS]:
-                opt_kwargs: dict[str, Any] = {
-                    "label": truncate_text(tt.label, 100),
-                    "value": str(tt.id),
-                }
-                if tt.description:
-                    opt_kwargs["description"] = truncate_text(tt.description, 100)
-                if tt.emoji:
-                    opt_kwargs["emoji"] = tt.emoji
-                try:
-                    options.append(discord.SelectOption(**opt_kwargs))
-                except ValueError:
-                    opt_kwargs.pop("emoji", None)
-                    options.append(discord.SelectOption(**opt_kwargs))
-            self.add_item(TicketOpenSelect(guild_id, options))
+            chunks = [
+                enabled_types[i : i + PANEL_MAX_SELECT_OPTIONS]
+                for i in range(0, len(enabled_types), PANEL_MAX_SELECT_OPTIONS)
+            ][:PANEL_MAX_SELECTS_PER_MESSAGE]
+            multi = len(chunks) > 1 or page_offset > 0
+            for idx, chunk in enumerate(chunks):
+                options: list[discord.SelectOption] = []
+                for tt in chunk:
+                    opt_kwargs: dict[str, Any] = {
+                        "label": truncate_text(tt.label, 100),
+                        "value": str(tt.id),
+                    }
+                    if tt.description:
+                        opt_kwargs["description"] = truncate_text(tt.description, 100)
+                    if tt.emoji:
+                        opt_kwargs["emoji"] = tt.emoji
+                    try:
+                        options.append(discord.SelectOption(**opt_kwargs))
+                    except ValueError:
+                        opt_kwargs.pop("emoji", None)
+                        options.append(discord.SelectOption(**opt_kwargs))
+                page_num = page_offset + idx
+                start_n = page_num * PANEL_MAX_SELECT_OPTIONS + 1
+                end_n = start_n + len(chunk) - 1
+                placeholder = (
+                    f"Choose a ticket type ({start_n}–{end_n})…"
+                    if multi
+                    else "Choose a ticket type to open…"
+                )
+                self.add_item(
+                    TicketOpenSelect(
+                        guild_id,
+                        options,
+                        page=page_num if multi else None,
+                        placeholder=placeholder,
+                    )
+                )
 
 
 class CloseReasonModal(discord.ui.Modal, title="Close Ticket"):
@@ -315,18 +366,14 @@ def _format_rule_display(rule: str, value: Any) -> str:
     return str(value)
 
 
-def _build_panel_embed(enabled_types: list[TicketType]) -> discord.Embed:
-    lines: list[str] = []
-    for tt in enabled_types:
-        prefix = f"{tt.emoji} " if tt.emoji else ""
-        desc = f" — {tt.description}" if tt.description else ""
-        lines.append(f"• {prefix}**{tt.label}**{desc}")
+def _build_panel_embed(
+    enabled_types: list[TicketType], *, page_suffix: str | None = None
+) -> discord.Embed:
+    entries = [(tt.emoji, tt.label, tt.description) for tt in enabled_types]
+    title = f"Open a Support Ticket ({page_suffix})" if page_suffix else "Open a Support Ticket"
     embed = discord.Embed(
-        title="Open a Support Ticket",
-        description=(
-            "Need help? Use the controls below to open a private support channel.\n\n"
-            + "\n".join(lines)
-        ),
+        title=title,
+        description=format_panel_description(entries),
         color=discord.Color.blurple(),
     )
     embed.set_footer(text="Only you and the relevant support team will see your ticket.")
@@ -453,6 +500,12 @@ class TicketsCog(commands.Cog):
             ticket = await tickets_db.get_ticket(session, ticket_id)
             if ticket is None or ticket.guild_id != interaction.guild.id:
                 await interaction.response.send_message("Ticket not found.", ephemeral=True)
+                return
+            if interaction.channel_id != ticket.channel_id:
+                await interaction.response.send_message(
+                    "This close button can only be used inside its ticket channel.",
+                    ephemeral=True,
+                )
                 return
             if ticket.status != TicketStatus.OPEN.value:
                 await interaction.response.send_message(
@@ -609,6 +662,7 @@ class TicketsCog(commands.Cog):
             _settings, old_tr = await tickets_db.set_server_rule(
                 session, guild.id, "transcript_channel_id", transcript_channel.id
             )
+            await tickets_db.set_setup_transcript_channel(session, guild.id, transcript_channel.id)
             existing_help = await tickets_db.get_ticket_type_by_key(
                 session, guild.id, DEFAULT_STARTER_TYPE_KEY
             )
@@ -646,12 +700,21 @@ class TicketsCog(commands.Cog):
             if created_starter
             else f"• Existing **`{DEFAULT_STARTER_TYPE_KEY}`** type left unchanged.\n"
         )
+        intent_warn = (
+            "\n⚠️ **Warning:** The message-content intent is currently disabled "
+            "(`ENABLE_MESSAGE_CONTENT_INTENT=false`). Ticket closes still work, but saved "
+            "transcripts will note that message content is unavailable.\n"
+            if getattr(getattr(self.bot, "settings", None), "enable_message_content_intent", True)
+            is False
+            else ""
+        )
         await interaction.followup.send(
             f"Ticketing setup complete!\n"
             f"• Category: **{category.name}**\n"
             f"• Transcript channel: {transcript_channel.mention} (private to owner & "
             "`manage_tickets` roles)\n"
-            f"{starter_note}\n"
+            f"{starter_note}"
+            f"{intent_warn}\n"
             "**Next steps:**\n"
             "1. Add at least one manage role: `/tickets type roles help manage add @role`\n"
             "2. Enable the type: `/tickets type edit help enabled:True`\n"
@@ -972,17 +1035,61 @@ class TicketsCog(commands.Cog):
                 )
 
         empty_label = "@everyone" if target == "open" else "*(none)*"
-        extra = (
-            "\nThis type was automatically **disabled** because it now has no manage roles."
-            if auto_disabled
-            else ""
-        )
-        await interaction.response.send_message(
+        notes: list[str] = []
+        if auto_disabled:
+            notes.append(
+                "This type was automatically **disabled** because it now has no manage roles."
+            )
+
+        deferred = False
+        if target == "manage" and old_ids != new_ids and interaction.guild is not None:
+            await interaction.response.defer(ephemeral=True)
+            deferred = True
+            removed_roles = set(old_ids) - set(new_ids)
+            added_roles = set(new_ids) - set(old_ids)
+            updated_count, failed_count = await self.service.reconcile_type_manage_roles(
+                interaction.guild,
+                row.id,
+                removed_role_ids=removed_roles,
+                added_role_ids=added_roles,
+            )
+            if updated_count or failed_count:
+                notes.append(
+                    f"Reconciled open tickets: **{updated_count}** updated, "
+                    f"**{failed_count}** failed"
+                    + (" (failures will retry automatically)." if failed_count else ".")
+                )
+
+        if (
+            target == "manage"
+            and act == "add"
+            and role is not None
+            and interaction.guild is not None
+        ):
+            unmentionable = unmentionable_manage_roles(interaction.guild, [role.id])
+            if unmentionable:
+                notes.append(
+                    f"⚠️ Warning: {role.mention} is not mentionable and I lack "
+                    "**Mention Everyone**, so welcome pings will not notify its members."
+                )
+
+        extra = ("\n" + "\n".join(notes)) if notes else ""
+        reply_text = (
             f"Updated **{target}** roles for **`{clean_key}`**: "
-            f"{_format_role_list(new_ids, empty_label=empty_label)}{extra}",
-            ephemeral=True,
-            allowed_mentions=discord.AllowedMentions.none(),
+            f"{_format_role_list(new_ids, empty_label=empty_label)}{extra}"
         )
+        if deferred:
+            await interaction.followup.send(
+                reply_text,
+                ephemeral=True,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+        else:
+            await interaction.response.send_message(
+                reply_text,
+                ephemeral=True,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
 
     @type_group.command(name="category", description="Set the Discord category for a ticket type")
     @app_commands.autocomplete(key=_type_key_autocomplete)
@@ -1061,6 +1168,22 @@ class TicketsCog(commands.Cog):
             await interaction.response.send_message(str(exc), ephemeral=True)
             return
 
+        if rule_name == "transcript_channel_id" and parsed is not None:
+            assert interaction.guild is not None
+            tr_channel, _ = await self.service._resolve_text_channel(interaction.guild, parsed)
+            is_ticket_ch = self.service.is_ticket_channel(parsed)
+            if not is_ticket_ch:
+                async with self.bot.database.sessions() as session:
+                    is_ticket_ch = (
+                        await tickets_db.get_ticket_by_channel(session, parsed) is not None
+                    )
+            tr_error = validate_transcript_channel(
+                interaction.guild, tr_channel, is_ticket_channel=is_ticket_ch
+            )
+            if tr_error is not None:
+                await interaction.response.send_message(tr_error, ephemeral=True)
+                return
+
         if type_key is None:
             async with self.bot.database.sessions.begin() as session:
                 _settings, old_val = await tickets_db.set_server_rule(
@@ -1138,6 +1261,7 @@ class TicketsCog(commands.Cog):
                 session, interaction.guild_id
             )
             ticket_type: TicketType | None = None
+            all_types: list[TicketType] = []
             if type_key is not None:
                 ticket_type = await tickets_db.get_ticket_type_by_key(
                     session, interaction.guild_id, type_key.strip().lower()
@@ -1147,6 +1271,8 @@ class TicketsCog(commands.Cog):
                         f"Ticket type `{type_key}` not found.", ephemeral=True
                     )
                     return
+            else:
+                all_types = await tickets_db.list_ticket_types(session, interaction.guild_id)
 
         srv_layer = tickets_db.rule_layer_from_settings(settings)
         type_layer = tickets_db.rule_layer_from_type(ticket_type) if ticket_type else None
@@ -1168,6 +1294,35 @@ class TicketsCog(commands.Cog):
                 name=name,
                 value=f"{_format_rule_display(name, val)}{suffix}",
                 inline=name != "welcome_message",
+            )
+
+        warnings: list[str] = []
+        if (
+            getattr(getattr(self.bot, "settings", None), "enable_message_content_intent", True)
+            is False
+        ):
+            warnings.append(
+                "Message-content intent is disabled (`ENABLE_MESSAGE_CONTENT_INTENT=false`): "
+                "closes still work, but transcripts will note that message content is unavailable."
+            )
+        if interaction.guild is not None:
+            role_ids_to_check: list[int] = (
+                list(ticket_type.manage_role_ids)
+                if ticket_type is not None
+                else sorted({rid for tt in all_types for rid in tt.manage_role_ids})
+            )
+            unmentionable = unmentionable_manage_roles(interaction.guild, role_ids_to_check)
+            if unmentionable:
+                role_mentions = ", ".join(r.mention for r in unmentionable)
+                warnings.append(
+                    "Non-mentionable manage role(s) without **Mention Everyone**: "
+                    f"{role_mentions}. Welcome pings will not notify those roles."
+                )
+        if warnings:
+            embed.add_field(
+                name="⚠️ Warnings",
+                value=truncate_text("\n".join(f"• {w}" for w in warnings), 1024),
+                inline=False,
             )
 
         await interaction.response.send_message(
@@ -1220,8 +1375,18 @@ class TicketsCog(commands.Cog):
             )
             return
 
-        embed = _build_panel_embed(enabled_types)
-        view = TicketPanelView(interaction.guild.id, enabled_types)
+        max_per_message = PANEL_MAX_SELECT_OPTIONS * PANEL_MAX_SELECTS_PER_MESSAGE
+        message_chunks = [
+            enabled_types[i : i + max_per_message]
+            for i in range(0, len(enabled_types), max_per_message)
+        ]
+        total_messages = len(message_chunks)
+
+        first_embed = _build_panel_embed(
+            message_chunks[0],
+            page_suffix=f"1/{total_messages}" if total_messages > 1 else None,
+        )
+        first_view = TicketPanelView(interaction.guild.id, message_chunks[0], page_offset=0)
 
         panel_msg: discord.Message | None = None
         if (
@@ -1231,20 +1396,41 @@ class TicketsCog(commands.Cog):
         ):
             try:
                 existing = await channel.fetch_message(settings.panel_message_id)
-                panel_msg = await existing.edit(embed=embed, view=view)
+                panel_msg = await existing.edit(embed=first_embed, view=first_view)
             except discord.HTTPException:
                 panel_msg = None
 
         if panel_msg is None:
             try:
                 panel_msg = await channel.send(
-                    embed=embed,
-                    view=view,
+                    embed=first_embed,
+                    view=first_view,
                     allowed_mentions=discord.AllowedMentions.none(),
                 )
             except discord.HTTPException as exc:
                 await interaction.response.send_message(
                     f"Failed to post the ticket panel ({type(exc).__name__}).", ephemeral=True
+                )
+                return
+
+        for msg_idx, chunk in enumerate(message_chunks[1:], start=1):
+            extra_embed = _build_panel_embed(chunk, page_suffix=f"{msg_idx + 1}/{total_messages}")
+            extra_view = TicketPanelView(
+                interaction.guild.id,
+                chunk,
+                page_offset=msg_idx * PANEL_MAX_SELECTS_PER_MESSAGE,
+            )
+            try:
+                await channel.send(
+                    embed=extra_embed,
+                    view=extra_view,
+                    allowed_mentions=discord.AllowedMentions.none(),
+                )
+            except discord.HTTPException as exc:
+                await interaction.response.send_message(
+                    f"Posted part 1 of the panel, but failed on part {msg_idx + 1} "
+                    f"({type(exc).__name__}).",
+                    ephemeral=True,
                 )
                 return
 

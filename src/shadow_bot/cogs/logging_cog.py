@@ -1128,6 +1128,8 @@ class LoggingCog(commands.Cog):
     async def on_raw_message_edit(self, payload: discord.RawMessageUpdateEvent) -> None:
         if payload.guild_id is None:
             return
+        if self._is_ticket_channel(payload.channel_id):
+            return
         guild = self.bot.get_guild(payload.guild_id)
         if guild is None:
             return
@@ -1223,9 +1225,19 @@ class LoggingCog(commands.Cog):
             content=content,
         )
 
+    def _is_ticket_channel(self, channel_id: int) -> bool:
+        tickets_service = getattr(self.bot, "tickets", None)
+        if tickets_service is not None and callable(
+            getattr(tickets_service, "is_ticket_channel", None)
+        ):
+            return bool(tickets_service.is_ticket_channel(channel_id))
+        return False
+
     @commands.Cog.listener()
     async def on_raw_message_delete(self, payload: discord.RawMessageDeleteEvent) -> None:
         if payload.guild_id is None:
+            return
+        if self._is_ticket_channel(payload.channel_id):
             return
         guild = self.bot.get_guild(payload.guild_id)
         if guild is None:
@@ -1269,6 +1281,8 @@ class LoggingCog(commands.Cog):
     @commands.Cog.listener()
     async def on_raw_bulk_message_delete(self, payload: discord.RawBulkMessageDeleteEvent) -> None:
         if payload.guild_id is None:
+            return
+        if self._is_ticket_channel(payload.channel_id):
             return
         guild = self.bot.get_guild(payload.guild_id)
         if guild is None:

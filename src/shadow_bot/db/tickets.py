@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 import uuid
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from sqlalchemy import BigInteger, cast, delete, func, select, update
+from sqlalchemy import BigInteger, Interval, cast, delete, func, or_, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -15,7 +15,10 @@ from shadow_bot.db.logging import ensure_guild_settings
 from shadow_bot.db.models import Ticket, TicketSettings, TicketType
 from shadow_bot.domain.logging import PURGE_BATCH_SIZE
 from shadow_bot.domain.tickets import (
+    CLOSE_CLAIM_LEASE_SECONDS,
+    MAX_ADDED_MEMBERS_PER_TICKET,
     RULE_NAMES,
+    TicketMemberLimitError,
     TicketRuleLayer,
     TicketStatus,
     ticket_retention_cutoff,
@@ -109,6 +112,16 @@ async def set_panel_location(
     return settings
 
 
+async def set_setup_transcript_channel(
+    session: AsyncSession,
+    guild_id: int,
+    channel_id: int | None,
+) -> TicketSettings:
+    settings = await get_or_create_ticket_settings(session, guild_id, lock=True)
+    settings.setup_transcript_channel_id = channel_id
+    return settings
+
+
 # --- Ticket types ------------------------------------------------------------
 
 
@@ -142,7 +155,17 @@ async def create_ticket_type(
     return row
 
 
-async def get_ticket_type(session: AsyncSession, type_id: uuid.UUID) -> TicketType | None:
+async def get_ticket_type(
+    session: AsyncSession, type_id: uuid.UUID, *, lock: bool = False
+) -> TicketType | None:
+    if lock:
+        stmt = (
+            select(TicketType)
+            .where(TicketType.id == type_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+        return (await session.execute(stmt)).scalar_one_or_none()
     return await session.get(TicketType, type_id)
 
 
@@ -399,6 +422,25 @@ async def list_open_ticket_channel_ids(session: AsyncSession) -> set[int]:
     return {int(cid) for cid in rows}
 
 
+async def list_all_ticket_channel_ids(session: AsyncSession) -> set[int]:
+    """Return all known ticket channel IDs (open, closing, and closed)."""
+    rows = (await session.execute(select(Ticket.channel_id))).scalars()
+    return {int(cid) for cid in rows}
+
+
+async def list_open_tickets_for_type(session: AsyncSession, type_id: uuid.UUID) -> list[Ticket]:
+    """Return all open tickets of ``type_id`` (for manage-role overwrite reconciliation)."""
+    stmt = (
+        select(Ticket)
+        .where(
+            Ticket.type_id == type_id,
+            Ticket.status == TicketStatus.OPEN.value,
+        )
+        .order_by(Ticket.opened_at.asc())
+    )
+    return list((await session.execute(stmt)).scalars().all())
+
+
 async def list_open_tickets_by_opener(
     session: AsyncSession, guild_id: int, opener_user_id: int
 ) -> list[Ticket]:
@@ -424,7 +466,10 @@ async def touch_ticket_activity(
             Ticket.channel_id == channel_id,
             Ticket.status == TicketStatus.OPEN.value,
         )
-        .values(last_activity_at=when, inactivity_warned_at=None)
+        .values(
+            last_activity_at=func.greatest(Ticket.last_activity_at, when),
+            inactivity_warned_at=None,
+        )
     )
     return bool(res.rowcount)
 
@@ -434,17 +479,17 @@ async def mark_inactivity_warned(
     ticket_id: uuid.UUID,
     *,
     now_utc: datetime | None = None,
+    last_activity_cutoff: datetime | None = None,
 ) -> bool:
     when = now_utc or datetime.now(UTC)
-    res = await session.execute(
-        update(Ticket)
-        .where(
-            Ticket.id == ticket_id,
-            Ticket.status == TicketStatus.OPEN.value,
-            Ticket.inactivity_warned_at.is_(None),
-        )
-        .values(inactivity_warned_at=when)
-    )
+    conditions = [
+        Ticket.id == ticket_id,
+        Ticket.status == TicketStatus.OPEN.value,
+        Ticket.inactivity_warned_at.is_(None),
+    ]
+    if last_activity_cutoff is not None:
+        conditions.append(Ticket.last_activity_at <= last_activity_cutoff)
+    res = await session.execute(update(Ticket).where(*conditions).values(inactivity_warned_at=when))
     return bool(res.rowcount)
 
 
@@ -454,34 +499,142 @@ async def transition_open_to_closing(
     *,
     closed_by_user_id: int | None,
     close_reason: str | None,
+    lease_seconds: int = CLOSE_CLAIM_LEASE_SECONDS,
+    last_activity_cutoff: datetime | None = None,
 ) -> Ticket | None:
-    """Atomically transition a ticket from ``open`` to ``closing``.
+    """Atomically transition a ticket from ``open`` to ``closing`` and claim the close lease.
 
     Returns the updated ``Ticket`` for the single winning caller, or ``None`` if
-    the ticket was already ``closing`` or ``closed``.
+    the ticket was already ``closing``/``closed`` or had newer activity than
+    ``last_activity_cutoff``.
     """
+    conditions = [
+        Ticket.id == ticket_id,
+        Ticket.status == TicketStatus.OPEN.value,
+    ]
+    if last_activity_cutoff is not None:
+        conditions.append(Ticket.last_activity_at <= last_activity_cutoff)
     stmt = (
         update(Ticket)
-        .where(Ticket.id == ticket_id, Ticket.status == TicketStatus.OPEN.value)
+        .where(*conditions)
         .values(
             status=TicketStatus.CLOSING.value,
             closed_by_user_id=closed_by_user_id,
             close_reason=close_reason,
+            close_claimed_until=func.now() + cast(timedelta(seconds=lease_seconds), Interval),
         )
         .returning(Ticket)
     )
     return (await session.execute(stmt)).scalar_one_or_none()
 
 
+async def claim_closing_ticket(
+    session: AsyncSession,
+    ticket_id: uuid.UUID,
+    *,
+    lease_seconds: int = CLOSE_CLAIM_LEASE_SECONDS,
+) -> datetime | None:
+    """Atomically acquire an expiring close lease on a ``closing`` ticket.
+
+    Succeeds only if the ticket is still ``closing`` and has no live lease.
+    Returns the new ``close_claimed_until`` timestamp, or ``None`` if already claimed.
+    """
+    stmt = (
+        update(Ticket)
+        .where(
+            Ticket.id == ticket_id,
+            Ticket.status == TicketStatus.CLOSING.value,
+            or_(
+                Ticket.close_claimed_until.is_(None),
+                Ticket.close_claimed_until < func.now(),
+            ),
+        )
+        .values(
+            close_claimed_until=func.now() + cast(timedelta(seconds=lease_seconds), Interval),
+        )
+        .returning(Ticket.close_claimed_until)
+    )
+    return (await session.execute(stmt)).scalar_one_or_none()
+
+
+async def renew_closing_ticket_claim(
+    session: AsyncSession,
+    ticket_id: uuid.UUID,
+    claimed_until: datetime | None,
+    *,
+    lease_seconds: int = CLOSE_CLAIM_LEASE_SECONDS,
+) -> datetime | None:
+    """Re-verify and extend this worker's close lease before performing a side effect."""
+    if claimed_until is None:
+        return None
+    stmt = (
+        update(Ticket)
+        .where(
+            Ticket.id == ticket_id,
+            Ticket.status == TicketStatus.CLOSING.value,
+            Ticket.close_claimed_until == claimed_until,
+        )
+        .values(
+            close_claimed_until=func.now() + cast(timedelta(seconds=lease_seconds), Interval),
+        )
+        .returning(Ticket.close_claimed_until)
+    )
+    return (await session.execute(stmt)).scalar_one_or_none()
+
+
+async def release_closing_ticket_claim(
+    session: AsyncSession,
+    ticket_id: uuid.UUID,
+    claimed_until: datetime | None = None,
+) -> bool:
+    """Clear a worker's close lease so a retryable failure can be retried on the next tick."""
+    conditions = [
+        Ticket.id == ticket_id,
+        Ticket.status == TicketStatus.CLOSING.value,
+    ]
+    if claimed_until is not None:
+        conditions.append(Ticket.close_claimed_until == claimed_until)
+    res = await session.execute(update(Ticket).where(*conditions).values(close_claimed_until=None))
+    return bool(res.rowcount)
+
+
+async def set_ticket_transcript_url(
+    session: AsyncSession,
+    ticket_id: uuid.UUID,
+    transcript_message_url: str,
+    *,
+    claimed_until: datetime | None = None,
+) -> bool:
+    """Persist ``transcript_message_url`` on a ``closing`` ticket before channel deletion."""
+    conditions = [
+        Ticket.id == ticket_id,
+        Ticket.status == TicketStatus.CLOSING.value,
+    ]
+    if claimed_until is not None:
+        conditions.append(Ticket.close_claimed_until == claimed_until)
+    res = await session.execute(
+        update(Ticket).where(*conditions).values(transcript_message_url=transcript_message_url)
+    )
+    return bool(res.rowcount)
+
+
 async def revert_closing_to_open(session: AsyncSession, ticket_id: uuid.UUID) -> bool:
-    """Revert a ``closing`` ticket back to ``open`` when transcript delivery fails."""
+    """Revert a ``closing`` ticket back to ``open`` when transcript delivery fails.
+
+    Never reverts a ticket that already has a persisted ``transcript_message_url``.
+    """
     res = await session.execute(
         update(Ticket)
-        .where(Ticket.id == ticket_id, Ticket.status == TicketStatus.CLOSING.value)
+        .where(
+            Ticket.id == ticket_id,
+            Ticket.status == TicketStatus.CLOSING.value,
+            Ticket.transcript_message_url.is_(None),
+        )
         .values(
             status=TicketStatus.OPEN.value,
             closed_by_user_id=None,
             close_reason=None,
+            close_claimed_until=None,
         )
     )
     return bool(res.rowcount)
@@ -495,12 +648,14 @@ async def mark_ticket_closed(
     closed_by_user_id: int | None = None,
     close_reason: str | None = None,
     transcript_message_url: str | None = None,
+    only_if_open: bool = False,
 ) -> Ticket | None:
     """Mark an ``open`` or ``closing`` ticket as ``closed``."""
     when = closed_at or datetime.now(UTC)
     values: dict[str, Any] = {
         "status": TicketStatus.CLOSED.value,
         "closed_at": when,
+        "close_claimed_until": None,
     }
     if closed_by_user_id is not None:
         values["closed_by_user_id"] = closed_by_user_id
@@ -509,20 +664,23 @@ async def mark_ticket_closed(
     if transcript_message_url is not None:
         values["transcript_message_url"] = transcript_message_url
 
-    stmt = (
-        update(Ticket)
-        .where(
-            Ticket.id == ticket_id,
-            Ticket.status.in_((TicketStatus.OPEN.value, TicketStatus.CLOSING.value)),
-        )
-        .values(**values)
-        .returning(Ticket)
-    )
+    conditions = [Ticket.id == ticket_id]
+    if only_if_open:
+        conditions.append(Ticket.status == TicketStatus.OPEN.value)
+        conditions.append(Ticket.transcript_message_url.is_(None))
+    else:
+        conditions.append(Ticket.status.in_((TicketStatus.OPEN.value, TicketStatus.CLOSING.value)))
+
+    stmt = update(Ticket).where(*conditions).values(**values).returning(Ticket)
     return (await session.execute(stmt)).scalar_one_or_none()
 
 
 async def add_ticket_member(
-    session: AsyncSession, ticket_id: uuid.UUID, user_id: int
+    session: AsyncSession,
+    ticket_id: uuid.UUID,
+    user_id: int,
+    *,
+    max_added: int = MAX_ADDED_MEMBERS_PER_TICKET,
 ) -> tuple[Ticket | None, bool]:
     stmt = (
         select(Ticket)
@@ -535,6 +693,8 @@ async def add_ticket_member(
     current = list(row.added_user_ids or [])
     if user_id in current:
         return row, False
+    if len(current) >= max_added:
+        raise TicketMemberLimitError(f"A ticket can have at most {max_added} added members.")
     current.append(user_id)
     row.added_user_ids = current
     return row, True
