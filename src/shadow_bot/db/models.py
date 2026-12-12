@@ -22,7 +22,7 @@ from sqlalchemy import (
     func,
     text,
 )
-from sqlalchemy.dialects.postgresql import JSONB, UUID
+from sqlalchemy.dialects.postgresql import ARRAY, JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column
 
 from shadow_bot.db.base import Base
@@ -297,6 +297,14 @@ class CapabilityUsage(Base):
 
 class AuditEvent(Base):
     __tablename__ = "audit_events"
+    __table_args__ = (
+        Index(
+            "ix_audit_events_unposted",
+            "guild_id",
+            "created_at",
+            postgresql_where=text("posted_at IS NULL"),
+        ),
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     guild_id: Mapped[int] = mapped_column(
@@ -311,9 +319,12 @@ class AuditEvent(Base):
     subject_account_id: Mapped[uuid.UUID | None] = mapped_column(
         UUID(as_uuid=True), ForeignKey("economy_accounts.id", ondelete="SET NULL")
     )
+    actor_user_id: Mapped[int | None] = mapped_column(BigInteger, index=True)
+    subject_user_id: Mapped[int | None] = mapped_column(BigInteger, index=True)
     event_type: Mapped[str] = mapped_column(String(50), nullable=False, index=True)
     succeeded: Mapped[bool] = mapped_column(Boolean, nullable=False)
     details: Mapped[dict[str, Any]] = mapped_column("metadata", JSONB, default=dict, nullable=False)
+    posted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), nullable=False, index=True
     )
@@ -651,6 +662,81 @@ class MediaIssueReport(Base):
     media_request_id: Mapped[uuid.UUID | None] = mapped_column(
         UUID(as_uuid=True), ForeignKey("media_requests.id", ondelete="SET NULL")
     )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False, index=True
+    )
+
+
+class GuildLogSettings(TimestampMixin, Base):
+    """Per-guild audit and server-event logging configuration (v0.19.0)."""
+
+    __tablename__ = "guild_log_settings"
+    __table_args__ = (
+        CheckConstraint(
+            "message_content_mode IN ('channel', 'database')",
+            name="ck_guild_log_settings_content_mode",
+        ),
+    )
+
+    guild_id: Mapped[int] = mapped_column(
+        BigInteger,
+        ForeignKey("guild_settings.guild_id", ondelete="CASCADE"),
+        primary_key=True,
+        autoincrement=False,
+    )
+    enabled_categories: Mapped[list[str]] = mapped_column(
+        ARRAY(String(32)),
+        default=lambda: ["bot_actions", "members", "moderation"],
+        server_default=text("ARRAY['bot_actions','members','moderation']::varchar[]"),
+        nullable=False,
+    )
+    category_channels: Mapped[dict[str, int]] = mapped_column(
+        JSONB,
+        default=dict,
+        server_default=text("'{}'::jsonb"),
+        nullable=False,
+    )
+    message_content_mode: Mapped[str] = mapped_column(
+        String(16),
+        default="database",
+        server_default="database",
+        nullable=False,
+    )
+    ignored_channel_ids: Mapped[list[int]] = mapped_column(
+        ARRAY(BigInteger),
+        default=list,
+        server_default=text("'{}'::bigint[]"),
+        nullable=False,
+    )
+    media_log_channel_id: Mapped[int | None] = mapped_column(BigInteger)
+
+
+class ServerLogEvent(Base):
+    """Server-event log row with fixed 15-day retention (v0.19.0)."""
+
+    __tablename__ = "server_log_events"
+    __table_args__ = (Index("ix_server_log_events_guild_created", "guild_id", "created_at"),)
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    guild_id: Mapped[int] = mapped_column(
+        BigInteger,
+        ForeignKey("guild_settings.guild_id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    category: Mapped[str] = mapped_column(String(20), nullable=False, index=True)
+    event_type: Mapped[str] = mapped_column(String(50), nullable=False, index=True)
+    actor_user_id: Mapped[int | None] = mapped_column(BigInteger)
+    subject_user_id: Mapped[int | None] = mapped_column(BigInteger, index=True)
+    channel_id: Mapped[int | None] = mapped_column(BigInteger)
+    details: Mapped[dict[str, Any]] = mapped_column(
+        "metadata",
+        JSONB,
+        default=dict,
+        server_default=text("'{}'::jsonb"),
+        nullable=False,
+    )
+    content: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), nullable=False, index=True
     )

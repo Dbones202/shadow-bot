@@ -342,6 +342,23 @@ def format_audit_line(row: AuditRow, style: CurrencyStyle) -> str:
         refunded = _int_detail(row.details, "refunded")
         ref_text = f", {refunded} refunded" if refunded is not None else ""
         body = f"**Game cancelled** ({reason}{ref_text})"
+    elif row.event_type == "logging_config_changed":
+        setting = str(row.details.get("setting") or "config")
+        old_val = row.details.get("old")
+        new_val = row.details.get("new")
+        change = f" · `{setting}`: `{old_val}` → `{new_val}`"
+        body = f"**Logging config changed** · {actor}{change}"
+    elif row.event_type == "media_requested":
+        media_type = str(row.details.get("media_type") or "media")
+        title = str(row.details.get("title") or "unknown title")
+        year = row.details.get("year")
+        year_note = f" ({year})" if year else ""
+        body = f"**Media requested** ({media_type}) · {actor} · **{title}**{year_note}"
+    elif row.event_type == "media_issue_reported":
+        title = str(row.details.get("title") or "unknown title")
+        issue = str(row.details.get("issue") or "")
+        issue_note = f" · {issue[:120]}" if issue else ""
+        body = f"**Media issue reported** · {actor} · **{title}**{issue_note}"
     else:
         label = row.event_type.replace("_", " ").title()
         status = "ok" if row.succeeded else "denied"

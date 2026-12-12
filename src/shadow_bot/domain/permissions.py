@@ -28,6 +28,7 @@ class Capability(StrEnum):
     REMOVE_CURRENCY = "remove_currency"
     RESET_ACCOUNTS = "reset_accounts"
     VIEW_AUDIT = "view_audit"
+    MANAGE_LOGGING = "manage_logging"
 
 
 CAPABILITY_LABELS: dict[Capability, str] = {
@@ -39,6 +40,7 @@ CAPABILITY_LABELS: dict[Capability, str] = {
     Capability.REMOVE_CURRENCY: "Remove currency",
     Capability.RESET_ACCOUNTS: "Reset accounts",
     Capability.VIEW_AUDIT: "View audit information",
+    Capability.MANAGE_LOGGING: "Manage logging",
 }
 
 CAPABILITY_DESCRIPTIONS: dict[Capability, str] = {
@@ -52,7 +54,8 @@ CAPABILITY_DESCRIPTIONS: dict[Capability, str] = {
     Capability.CREATE_CURRENCY: "Mint currency via `/economy add` or `/hungrygames` pot seeds.",
     Capability.REMOVE_CURRENCY: "Remove currency via `/economy remove`.",
     Capability.RESET_ACCOUNTS: "Reset member balances to zero via `/economy reset`.",
-    Capability.VIEW_AUDIT: "View `/economy audit` and inspect other members' `/history`.",
+    Capability.VIEW_AUDIT: "View `/economy audit`, `/audit search`, and other members' `/history`.",
+    Capability.MANAGE_LOGGING: "Configure server audit & event logging (`/logging`).",
 }
 
 #: Capabilities that consume numeric currency amounts against per-action / daily limits.
