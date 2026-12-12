@@ -20,6 +20,7 @@ separate container over the private LAN.
 - `/pay` — send cash to another member
 - `/history` — paginated, filterable transaction ledger for your own account (or any member for admins)
 - `/economy add`, `/economy remove`, `/economy reset`, and `/economy audit` — capability-gated currency creation/removal (with optional per-action and local-calendar-day limits), balance resets, and audit log viewer
+- `/logging status|enable|disable|channel|setup|content_mode|ignore|unignore|media_channel` and `/audit search` — unified per-guild audit and server-event logging (`bot_actions`, `members`, `moderation`, `messages`, `server`, `voice`), configurable message-content storage mode (`database` vs `channel`), ignored channels, per-guild media log channel override, background outbox delivery, and fixed 15-day / 365-day retention purges
 - `/permissions grant|revoke|list|check` — delegated role capability management per `ECONOMY_SPEC.md`; guild owners cannot be locked out, and Discord's Administrator permission no longer grants economy access on its own
 - `/income add|remove|list` — attach a payout and cooldown to a Discord role
 - `/collect` — members collect every income role they hold that is ready
@@ -66,6 +67,8 @@ A web dashboard is next. See `ECONOMY_SPEC.md` for the economy foundation.
 | `/economy remove <member> <amount> [cash\|bank]` | `remove_currency` | Removes currency, stopping at the configured floor and enforcing delegated per-action/daily limits. |
 | `/economy reset <member>` | `reset_accounts` | Resets a member's cash and bank balances to zero, writing a ledger entry and `account_reset` audit event. |
 | `/economy audit [member] [event_type] [page]` | `view_audit` | Paginated server audit log (`currency_created`, `currency_removed`, `account_reset`, `permission_granted`, `permission_revoked`, `interest_paid`, `game_complete`, `game_cancelled`). |
+| `/logging status\|enable\|disable\|channel\|setup\|content_mode\|ignore\|unignore\|media_channel` | `manage_logging` | Configures per-guild audit and server-event logging categories, channel routing, `database`/`channel` message content mode, ignored channels, and per-guild media log channel override. |
+| `/audit search [category] [member] [actor] [event_type] [days]` | `view_audit` | Searches across bot-action `audit_events` and `server_log_events` newest first with pagination and filters (1–365 days, default 7). |
 | `/permissions grant <role> <capability> [per_action_limit] [daily_limit]` | `manage_permissions` | Grants or updates an economy capability for a Discord role (rejects `@everyone`; optional limits for currency creation/removal). |
 | `/permissions revoke <role> <capability>` | `manage_permissions` | Revokes an economy capability from a Discord role and audits the change. |
 | `/permissions list [role]` | `manage_permissions` | Lists delegated capabilities configured for this server (optionally filtered to one role). |

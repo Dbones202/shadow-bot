@@ -298,6 +298,11 @@ class StoreCog(commands.Cog):
                 effect_type.value,
                 exc,
             )
+            refund_reason = (
+                f"{type(exc).__name__}: {exc.text}"
+                if getattr(exc, "text", None)
+                else type(exc).__name__
+            )
             async with self.bot.database.sessions.begin() as session:
                 await store_db.refund_consumed_item(
                     session,
@@ -306,6 +311,8 @@ class StoreCog(commands.Cog):
                     item.id,
                     quantity=1,
                     item_name=item_name,
+                    effect_type=effect_type.value,
+                    reason=refund_reason,
                     correlation_id=correlation_id,
                 )
             return (

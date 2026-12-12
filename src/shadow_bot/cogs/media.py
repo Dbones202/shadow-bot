@@ -24,6 +24,7 @@ from discord import app_commands
 from discord.ext import commands, tasks
 
 from shadow_bot.cogs._permissions import resolve_capability
+from shadow_bot.db import logging as logging_db
 from shadow_bot.db import media as media_db
 from shadow_bot.db.models import MediaRequest
 from shadow_bot.domain.authority import Authority
@@ -385,6 +386,18 @@ class MediaCog(commands.Cog):
                 title=candidate.title,
                 year=candidate.year,
             )
+            await logging_db.record_bot_audit_event(
+                session,
+                interaction.guild_id,
+                event_type="media_requested",
+                actor_user_id=interaction.user.id,
+                details={
+                    "media_type": media_type,
+                    "title": candidate.title,
+                    "year": candidate.year,
+                    "actor_user_id": str(interaction.user.id),
+                },
+            )
 
         server_channel = await self._guild_media_channel(interaction.guild_id)
         if server_channel is not None:
@@ -408,16 +421,16 @@ class MediaCog(commands.Cog):
 
         if server_channel is not None:
             try:
-                await server_channel.send(notice)
+                await server_channel.send(notice, allowed_mentions=discord.AllowedMentions.none())
             except discord.HTTPException:
                 LOGGER.warning(
                     "Could not post media request notice to server channel %s", server_channel.id
                 )
 
-        channel = await self._log_channel()
+        channel = await self._log_channel(interaction.guild_id)
         if channel is not None and (server_channel is None or channel.id != server_channel.id):
             try:
-                await channel.send(notice)
+                await channel.send(notice, allowed_mentions=discord.AllowedMentions.none())
             except discord.HTTPException:
                 LOGGER.warning("Could not post media request notice to global log")
 
@@ -450,6 +463,17 @@ class MediaCog(commands.Cog):
                 description=issue,
                 media_request_id=matched.id if matched else None,
             )
+            await logging_db.record_bot_audit_event(
+                session,
+                interaction.guild_id,
+                event_type="media_issue_reported",
+                actor_user_id=interaction.user.id,
+                details={
+                    "title": title,
+                    "issue": issue[:500],
+                    "actor_user_id": str(interaction.user.id),
+                },
+            )
 
         await interaction.response.send_message(
             f"Reported an issue with **{title}**. Thanks — I've flagged it.", ephemeral=True
@@ -466,25 +490,37 @@ class MediaCog(commands.Cog):
 
         if server_channel is not None:
             try:
-                await server_channel.send(report_text)
+                await server_channel.send(
+                    report_text, allowed_mentions=discord.AllowedMentions.none()
+                )
             except discord.HTTPException:
                 LOGGER.warning(
                     "Could not post issue report to server channel %s", server_channel.id
                 )
 
-        channel = await self._log_channel()
+        channel = await self._log_channel(interaction.guild_id)
         if channel is not None and (server_channel is None or channel.id != server_channel.id):
             try:
-                await channel.send(report_text)
+                await channel.send(report_text, allowed_mentions=discord.AllowedMentions.none())
             except discord.HTTPException:
                 LOGGER.warning("Could not post issue report to global log")
 
-    async def _log_channel(self) -> discord.abc.Messageable | None:
+    async def _log_channel(self, guild_id: int | None = None) -> discord.abc.Messageable | None:
         """The dedicated channel for "who requested what" and issue-report
-        notifications, if one is configured. A missing/unreachable channel is
-        not an error — requests and reports still work, they just are not
-        logged anywhere until MEDIA_LOG_CHANNEL_ID is set correctly."""
-        channel_id = self.bot.settings.media_log_channel_id
+        notifications, if one is configured. Per-guild `guild_log_settings.media_log_channel_id`
+        takes precedence when set (D5); otherwise falls back to global `MEDIA_LOG_CHANNEL_ID`.
+        A missing/unreachable channel is not an error — requests and reports still work."""
+        channel_id: int | None = None
+        if guild_id is not None:
+            audit_log = getattr(self.bot, "audit_log", None)
+            if audit_log is not None:
+                log_settings = await audit_log.get_settings(guild_id)
+                channel_id = log_settings.media_log_channel_id
+            else:
+                async with self.bot.database.sessions() as session:
+                    channel_id = await logging_db.get_media_log_channel_id(session, guild_id)
+        if channel_id is None:
+            channel_id = self.bot.settings.media_log_channel_id
         if channel_id is None:
             return None
         channel = self.bot.get_channel(channel_id)

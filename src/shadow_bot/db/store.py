@@ -17,6 +17,7 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from shadow_bot.db.economy import get_or_create_account
+from shadow_bot.db.logging import record_bot_audit_event
 from shadow_bot.db.models import EconomyAccount, InventoryItem, LedgerEntry, StoreItem
 from shadow_bot.domain.store import (
     EffectType,
@@ -209,6 +210,19 @@ async def purchase(
             details={"item_id": str(item.id), "item_name": item.name, "quantity": quantity},
         )
     )
+    await record_bot_audit_event(
+        session,
+        guild_id,
+        event_type="store_purchase",
+        actor_user_id=user_id,
+        subject_user_id=user_id,
+        details={
+            "item_id": str(item.id),
+            "item_name": item.name,
+            "quantity": quantity,
+            "total_cost": result.total_cost,
+        },
+    )
     return account, item, existing
 
 
@@ -286,6 +300,20 @@ async def consume_item(
             },
         )
     )
+    await record_bot_audit_event(
+        session,
+        guild_id,
+        event_type="store_use",
+        actor_user_id=user_id,
+        subject_user_id=user_id,
+        details={
+            "correlation_id": str(correlation_id),
+            "item_id": str(item.id),
+            "item_name": item.name,
+            "effect_type": item.effect_type,
+            "quantity": quantity,
+        },
+    )
     return account, item, remaining, correlation_id
 
 
@@ -297,10 +325,12 @@ async def refund_consumed_item(
     *,
     quantity: int = 1,
     item_name: str = "item",
+    effect_type: str | None = None,
+    reason: str | None = None,
     correlation_id: uuid.UUID | None = None,
 ) -> None:
     """Restore ``quantity`` to inventory and record a correlated refund ledger entry
-    when a Discord side-effect fails after consumption."""
+    and ``store_use_refunded`` audit event when a Discord side-effect fails after consumption."""
     account = await get_or_create_account(session, guild_id, user_id, lock=True)
     stmt = (
         pg_insert(InventoryItem)
@@ -311,9 +341,10 @@ async def refund_consumed_item(
         )
     )
     await session.execute(stmt)
+    corr_id = correlation_id or uuid.uuid4()
     session.add(
         LedgerEntry(
-            correlation_id=correlation_id or uuid.uuid4(),
+            correlation_id=corr_id,
             guild_id=guild_id,
             subject_account_id=account.id,
             actor_account_id=account.id,
@@ -324,4 +355,23 @@ async def refund_consumed_item(
             applied_amount=None,
             details={"item_id": str(item_id), "item_name": item_name, "quantity": quantity},
         )
+    )
+    audit_details: dict[str, Any] = {
+        "correlation_id": str(corr_id),
+        "item_id": str(item_id),
+        "item_name": item_name,
+        "quantity": quantity,
+    }
+    if effect_type is not None:
+        audit_details["effect_type"] = effect_type
+    if reason is not None:
+        audit_details["reason"] = reason
+    await record_bot_audit_event(
+        session,
+        guild_id,
+        event_type="store_use_refunded",
+        actor_user_id=user_id,
+        subject_user_id=user_id,
+        succeeded=False,
+        details=audit_details,
     )

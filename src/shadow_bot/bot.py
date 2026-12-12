@@ -9,9 +9,11 @@ from discord.ext import commands
 
 from shadow_bot.config import Settings
 from shadow_bot.db.session import Database
+from shadow_bot.domain.logging import DEFAULT_MESSAGE_CACHE_SIZE
 from shadow_bot.domain.narration import load_event_library
 from shadow_bot.domain.party_games import load_party_prompts
 from shadow_bot.logging_config import configure_logging
+from shadow_bot.services.audit_log import AuditLogService
 
 LOGGER = logging.getLogger(__name__)
 
@@ -34,6 +36,7 @@ EXTENSIONS: tuple[str, ...] = (
     "shadow_bot.cogs.permissions",
     "shadow_bot.cogs.roulette",
     "shadow_bot.cogs.party_games",
+    "shadow_bot.cogs.logging_cog",
 )
 
 
@@ -42,9 +45,14 @@ class EconomyBot(commands.Bot):
         intents = discord.Intents.default()
         intents.members = settings.enable_members_intent
         intents.message_content = settings.enable_message_content_intent
-        super().__init__(command_prefix=commands.when_mentioned, intents=intents)
+        super().__init__(
+            command_prefix=commands.when_mentioned,
+            intents=intents,
+            max_messages=DEFAULT_MESSAGE_CACHE_SIZE,
+        )
         self.settings = settings
         self.database = database
+        self.audit_log = AuditLogService(self)
         #: Narration defaults (M9): read once at startup from EVENTS_DIR, with
         #: the packaged copy as a fallback. GamesCog and ActivitiesCog both
         #: build their per-guild NarrationLibrary from this same dict, layered

@@ -208,10 +208,16 @@ async def test_handle_selection_posts_to_media_channel_and_dedups_log_channel() 
     )
     (candidate,) = parse_radarr_lookup([RADARR_RESULT])
 
+    audit_mock = AsyncMock()
     with (
         patch("shadow_bot.cogs.media.media_db.is_allowed", AsyncMock(return_value=True)),
         patch("shadow_bot.cogs.media.media_db.create_request", AsyncMock()),
         patch("shadow_bot.cogs.media.media_db.get_media_channel", AsyncMock(return_value=500)),
+        patch("shadow_bot.cogs.media.logging_db.record_bot_audit_event", audit_mock),
+        patch(
+            "shadow_bot.cogs.media.logging_db.get_media_log_channel_id",
+            AsyncMock(return_value=None),
+        ),
         patch.object(
             cog, "_radarr", return_value=SimpleNamespace(add=AsyncMock(return_value={"id": 77}))
         ),
@@ -220,7 +226,11 @@ async def test_handle_selection_posts_to_media_channel_and_dedups_log_channel() 
 
     assert shared_channel.send.await_count == 1
     assert "Arrival (2016)" in shared_channel.send.await_args.args[0]
+    assert shared_channel.send.await_args.kwargs["allowed_mentions"].to_dict() == {"parse": []}
     assert "<#500>" in interaction.followup.send.await_args.args[0]
+    assert audit_mock.await_count == 1
+    assert audit_mock.await_args.kwargs["event_type"] == "media_requested"
+    assert audit_mock.await_args.kwargs["actor_user_id"] == 42
 
 
 @pytest.mark.asyncio
@@ -237,17 +247,50 @@ async def test_report_issue_posts_to_both_server_and_distinct_global_log() -> No
         response=SimpleNamespace(send_message=AsyncMock()),
     )
 
+    audit_mock = AsyncMock()
     with (
         patch("shadow_bot.cogs.media.media_db.is_allowed", AsyncMock(return_value=True)),
         patch("shadow_bot.cogs.media.media_db.find_request_by_title", AsyncMock(return_value=None)),
         patch("shadow_bot.cogs.media.media_db.create_issue_report", AsyncMock()),
         patch("shadow_bot.cogs.media.media_db.get_media_channel", AsyncMock(return_value=500)),
+        patch("shadow_bot.cogs.media.logging_db.record_bot_audit_event", audit_mock),
+        patch(
+            "shadow_bot.cogs.media.logging_db.get_media_log_channel_id",
+            AsyncMock(return_value=None),
+        ),
     ):
         await cog.report_issue.callback(cog, interaction, "Arrival", "Wrong audio language")
 
     assert server_channel.send.await_count == 1
     assert log_channel.send.await_count == 1
     assert "Wrong audio language" in server_channel.send.await_args.args[0]
+    for channel in (server_channel, log_channel):
+        assert channel.send.await_args.kwargs["allowed_mentions"].to_dict() == {"parse": []}
+    assert audit_mock.await_count == 1
+    assert audit_mock.await_args.kwargs["event_type"] == "media_issue_reported"
+    assert audit_mock.await_args.kwargs["actor_user_id"] == 42
+
+
+@pytest.mark.asyncio
+async def test_log_channel_prefers_per_guild_override_over_global_fallback() -> None:
+    guild_log = SimpleNamespace(id=777, send=AsyncMock())
+    global_log = SimpleNamespace(id=600, send=AsyncMock())
+    bot = _make_media_bot(log_channel_id=600, channels={777: guild_log, 600: global_log})
+    cog = MediaCog(bot)  # type: ignore[arg-type]
+
+    with patch(
+        "shadow_bot.cogs.media.logging_db.get_media_log_channel_id",
+        AsyncMock(return_value=777),
+    ):
+        ch = await cog._log_channel(guild_id=1)
+    assert ch is guild_log
+
+    with patch(
+        "shadow_bot.cogs.media.logging_db.get_media_log_channel_id",
+        AsyncMock(return_value=None),
+    ):
+        ch_fallback = await cog._log_channel(guild_id=1)
+    assert ch_fallback is global_log
 
 
 @pytest.mark.asyncio

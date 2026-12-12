@@ -5,6 +5,20 @@ All notable changes to Shadow Bot will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.19.0] - 2026-12-11
+
+### Added
+- **Unified audit & server-event logging (`/logging`, `/audit search`)**:
+  - New extensible category registry (`domain/logging.py`) covering `bot_actions`, `members`, `moderation`, `messages`, `server`, and `voice` — with `bot_actions`, `members`, and `moderation` enabled by default and `messages`, `server`, and `voice` opt-in per server.
+  - Database migration `0010_audit_logging` adding `guild_log_settings`, `server_log_events`, and `actor_user_id`/`subject_user_id`/`posted_at` columns on `audit_events` (backfilled from `economy_accounts` and existing history marked posted).
+  - New `manage_logging` delegated capability (`Capability.MANAGE_LOGGING`) configurable through `/permissions grant|revoke|list|check` (non-currency, numeric limits rejected).
+  - `/logging status|enable|disable|channel|setup|content_mode|ignore|unignore|media_channel` for per-guild configuration: private `audit-logs` channel setup, per-category routing with bot permission validation, `database` vs `channel` message-content storage modes, ignored channels, and per-guild media log channel overrides (falling back to global `MEDIA_LOG_CHANNEL_ID` when unset).
+  - `/audit search [category] [member] [actor] [event_type] [days]` merging `audit_events` and `server_log_events` newest first with Prev/Next pagination and `view_audit` re-checks.
+  - Background outbox (`15s` loop, `FOR UPDATE SKIP LOCKED`, batches of ≤ 25, max 3 attempts) posting `audit_events` to configured `bot_actions` channels, and daily batched retention purge (`15 days` for `server_log_events`, `365 days` for `audit_events`).
+  - Bot-action audit writers for `logging_config_changed`, `media_requested`, and `media_issue_reported`, plus bot-message abbreviation (100 chars + `…`, attachment count) and raised client `max_messages=5000`.
+  - Member-leave anonymization now also nulls `audit_events.actor_user_id` and `audit_events.subject_user_id` for the departed user in that guild, while `server_log_events` keep user IDs for their 15-day retention window.
+  - `/logging status` warns when `View Audit Log` is missing (kicks appear as member leaves and moderation actors are unknown) or when `ENABLE_MEMBERS_INTENT` is off (which member events, member-leave anonymization, and timeout fallback depend on).
+
 ## [0.18.0] - 2026-12-06
 
 ### Added

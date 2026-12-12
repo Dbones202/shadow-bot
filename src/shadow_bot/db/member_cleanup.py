@@ -1,10 +1,11 @@
 from __future__ import annotations
 
-from sqlalchemy import delete, select
+from sqlalchemy import delete, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from shadow_bot.db.games import anonymise_participants
 from shadow_bot.db.models import (
+    AuditEvent,
     EconomyAccount,
     RoleCollectionCooldown,
     RoleIncomeRule,
@@ -32,6 +33,28 @@ async def delete_member_economy(session: AsyncSession, guild_id: int, user_id: i
     Returns the number of game rows anonymised, so the caller can log it.
     """
     anonymised = await anonymise_participants(session, guild_id, user_id)
+    # Anonymize direct user IDs on bot-action audit_events in this guild
+    # (ECONOMY_SPEC "Lifecycle and auditing"). server_log_events retain IDs
+    # for their 15-day life so member_leave entries still identify who left.
+    await session.execute(
+        update(AuditEvent)
+        .where(AuditEvent.guild_id == guild_id, AuditEvent.actor_user_id == user_id)
+        .values(actor_user_id=None)
+    )
+    await session.execute(
+        update(AuditEvent)
+        .where(AuditEvent.guild_id == guild_id, AuditEvent.subject_user_id == user_id)
+        .values(subject_user_id=None)
+    )
+    # Older and accountless writers also put the actor ID in metadata for display.
+    await session.execute(
+        update(AuditEvent)
+        .where(
+            AuditEvent.guild_id == guild_id,
+            AuditEvent.details["actor_user_id"].as_string() == str(user_id),
+        )
+        .values(details=AuditEvent.details.op("-")("actor_user_id"))
+    )
     await session.execute(
         delete(EconomyAccount).where(
             EconomyAccount.guild_id == guild_id,
