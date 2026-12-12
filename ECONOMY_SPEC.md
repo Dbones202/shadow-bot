@@ -70,7 +70,7 @@ per-action and daily limits apply. Attempts that exceed a limit are rejected and
 
 - Leaving, being kicked, or being banned deletes the member's account, cooldowns, capability usage,
   and owned ledger entries through database cascades.
-- References to a departed member in other audit records are anonymized (including nulling `actor_user_id` and `subject_user_id` on `audit_events` in that guild; short-lived `server_log_events` retain IDs for their 15-day life so `member_leave` entries remain readable).
+- References to a departed member in other audit records are anonymized (including nulling `actor_user_id` and `subject_user_id` on `audit_events` in that guild, and nulling `opener_user_id`, `closed_by_user_id`, and removing them from `added_user_ids` on **closed** `tickets` in that guild; open tickets stay open until closed, and short-lived `server_log_events` retain IDs for their 15-day life so `member_leave` entries remain readable).
 - Existing messages in a Discord audit channel remain in Discord.
 - Rejoining creates a new zero-balance account.
 

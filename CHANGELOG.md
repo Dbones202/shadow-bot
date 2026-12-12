@@ -5,6 +5,18 @@ All notable changes to Shadow Bot will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.20.0] - 2026-12-11
+
+### Added
+- **Private support ticketing (`/tickets`, `/ticket`)**:
+  - Database migration `0011_ticketing` adding `ticket_settings`, `ticket_types`, and `tickets` with atomic per-type ticket numbering (`UPDATE ticket_types SET next_number = next_number + 1 ... RETURNING`) and unique `(type_id, number)` keys (`{type}-{number:04d}`). No ticket message text is stored in the database.
+  - New `manage_tickets` delegated capability (`Capability.MANAGE_TICKETS`) configurable via `/permissions grant|revoke|list|check` (non-currency, numeric limits rejected). Gates `/tickets` configuration without granting visibility into ticket channels.
+  - `/tickets setup`, `/tickets type create|edit|delete|list|roles|category`, `/tickets rules set|show`, and `/tickets panel <channel>` for multi-type ticketing with per-type open/manage roles, server-wide defaults plus per-type rule overrides (`max_open_per_user`, `opener_can_close`, `require_close_reason`, `inactivity_close_hours`, `transcripts_enabled`, `transcript_channel_id`, `dm_transcript_to_opener`, `welcome_message`), and persistent `DynamicItem` panel buttons (up to 5 types) or select menu (>5 types).
+  - `/ticket open [type]`, `/ticket close [reason]`, `/ticket add <member>`, and `/ticket remove <member>`, plus a persistent Close button on each ticket's welcome embed (with confirmation step or required-reason modal) and manage-role pings restricted via `AllowedMentions`.
+  - Crash-safe atomic `open → closing → closed` workflow: generates a `.txt` transcript (listing attachments by filename and size only) + summary embed, posts to the configured transcript channel (and optional best-effort DM to opener), writes `ticket_closed` / `ticket_auto_closed` audit events, and deletes the channel only after transcript delivery succeeds (reverting to `open` and keeping the channel on failure).
+  - Throttled activity tracking (≤ 1 DB write per ticket per minute via an in-memory channel set), immediate cleanup on manual channel deletion (`on_guild_channel_delete`), opener-leave handling keeping open tickets open and updating the welcome embed, and a 5-minute background recovery loop for resuming `closing` tickets, detecting deleted channels, and sending inactivity warnings (75%) / auto-closes (100%).
+  - Bot-action audit events (`ticket_opened`, `ticket_closed`, `ticket_member_added`, `ticket_member_removed`, `ticket_config_changed`, `ticket_auto_closed`) visible in `/audit search`, 365-day retention purge of closed tickets in the daily purge loop, and member-leave anonymization of user IDs on closed tickets.
+
 ## [0.19.0] - 2026-12-11
 
 ### Added
