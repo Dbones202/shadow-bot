@@ -532,9 +532,10 @@ async def test_logging_disable_bot_actions_explains_db_storage_stays_on() -> Non
 async def test_logging_status_warns_when_members_intent_disabled() -> None:
     bot = _make_bot(enable_members_intent=False, enable_message_content_intent=False)
     cog = LoggingCog(bot)  # type: ignore[arg-type]
+    me = SimpleNamespace(guild_permissions=SimpleNamespace(view_audit_log=False))
     interaction = SimpleNamespace(
         guild_id=100,
-        guild=SimpleNamespace(owner_id=1),
+        guild=SimpleNamespace(owner_id=1, me=me),
         user=SimpleNamespace(id=1, roles=[]),
         response=SimpleNamespace(send_message=AsyncMock()),
     )
@@ -553,6 +554,9 @@ async def test_logging_status_warns_when_members_intent_disabled() -> None:
     embed = interaction.response.send_message.await_args.kwargs["embed"]
     field_text = " ".join(f.value for f in embed.fields)
     assert "ENABLE_MEMBERS_INTENT" in field_text
+    assert "member-leave anonymization" in field_text
+    assert "timeout fallback" in field_text
+    assert "kicks will appear as member leaves and moderation actors are unknown" in field_text
     assert "15 days" in (embed.footer.text or "")
     assert "365 days" in (embed.footer.text or "")
 

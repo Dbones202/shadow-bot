@@ -104,7 +104,7 @@ New cog `src/shadow_bot/cogs/logging_cog.py` (add to `EXTENSIONS`; update `tests
 - Follow existing patterns: domain logic pure in `domain/`, DB access in `db/` (new `db/logging.py`), cogs thin. Use `async with bot.database.sessions.begin()`.
 - Group-level visibility: no `default_permissions` on groups (v0.15.0 rule). Authorization happens inside the handlers through the capability helpers in `cogs/_permissions.py`.
 - Listeners must be cheap: read guild settings through a small in-memory cache (TTL 60 s, invalidated on `/logging` writes) so a busy server doesn't query settings on every message.
-- Feature flags: if `ENABLE_MESSAGE_CONTENT_INTENT` is false, message events still log metadata, with content marked unavailable. If `ENABLE_MEMBERS_INTENT` is false, `/logging status` warns that member events won't arrive.
+- Feature flags: if `ENABLE_MESSAGE_CONTENT_INTENT` is false, message events still log metadata, with content marked unavailable. If `ENABLE_MEMBERS_INTENT` is false, `/logging status` warns that member events won't arrive and that member-leave anonymization and timeout fallback depend on it. If the bot lacks View Audit Log, `/logging status` warns that kicks will appear as member leaves and moderation actors are unknown (accepted limitation; kicks are not inferred).
 - Type hints throughout. `ruff check .` and `ruff format --check .` must pass.
 
 ## 9. Tests (minimum)

@@ -17,6 +17,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Background outbox (`15s` loop, `FOR UPDATE SKIP LOCKED`, batches of ≤ 25, max 3 attempts) posting `audit_events` to configured `bot_actions` channels, and daily batched retention purge (`15 days` for `server_log_events`, `365 days` for `audit_events`).
   - Bot-action audit writers for `logging_config_changed`, `media_requested`, and `media_issue_reported`, plus bot-message abbreviation (100 chars + `…`, attachment count) and raised client `max_messages=5000`.
   - Member-leave anonymization now also nulls `audit_events.actor_user_id` and `audit_events.subject_user_id` for the departed user in that guild, while `server_log_events` keep user IDs for their 15-day retention window.
+  - `/logging status` warns when `View Audit Log` is missing (kicks appear as member leaves and moderation actors are unknown) or when `ENABLE_MEMBERS_INTENT` is off (which member events, member-leave anonymization, and timeout fallback depend on).
 
 ## [0.18.0] - 2026-12-06
 

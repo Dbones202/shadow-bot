@@ -315,15 +315,25 @@ class LoggingCog(commands.Cog):
         warnings: list[str] = []
         if not self.bot.settings.enable_members_intent:
             warnings.append(
-                "⚠️ `ENABLE_MEMBERS_INTENT` is disabled — `members` events will not arrive."
+                "⚠️ `ENABLE_MEMBERS_INTENT` is disabled — `members` events will not arrive "
+                "(member-leave anonymization and timeout fallback also depend on it)."
             )
         if not self.bot.settings.enable_message_content_intent:
             warnings.append(
                 "ℹ️ `ENABLE_MESSAGE_CONTENT_INTENT` is disabled — message events log metadata "
                 "only with content marked unavailable."
             )
+        guild = interaction.guild
+        me = getattr(guild, "me", None) if guild is not None else None
+        if me is not None and not me.guild_permissions.view_audit_log:
+            warnings.append(
+                "⚠️ Missing **View Audit Log** permission — kicks will appear as member leaves "
+                "and moderation actors are unknown."
+            )
         if warnings:
-            embed.add_field(name="Intent notices", value="\n".join(warnings), inline=False)
+            embed.add_field(
+                name="Intent & permission notices", value="\n".join(warnings), inline=False
+            )
 
         embed.set_footer(
             text=(
