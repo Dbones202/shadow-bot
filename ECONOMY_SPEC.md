@@ -25,6 +25,7 @@ Initial capabilities are:
 - Remove currency
 - Reset accounts
 - View audit information
+- Manage logging
 
 A role grant can have an optional maximum per action and maximum per local calendar day. A missing
 limit means unlimited. When several member roles grant the same capability, the most permissive
@@ -69,7 +70,7 @@ per-action and daily limits apply. Attempts that exceed a limit are rejected and
 
 - Leaving, being kicked, or being banned deletes the member's account, cooldowns, capability usage,
   and owned ledger entries through database cascades.
-- References to a departed member in other audit records are anonymized.
+- References to a departed member in other audit records are anonymized (including nulling `actor_user_id` and `subject_user_id` on `audit_events` in that guild; short-lived `server_log_events` retain IDs for their 15-day life so `member_leave` entries remain readable).
 - Existing messages in a Discord audit channel remain in Discord.
 - Rejoining creates a new zero-balance account.
 
