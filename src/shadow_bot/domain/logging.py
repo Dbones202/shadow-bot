@@ -60,6 +60,12 @@ BOT_ACTION_NEW_EVENT_TYPES: tuple[str, ...] = (
     "store_purchase",
     "store_use",
     "store_use_refunded",
+    "ticket_opened",
+    "ticket_closed",
+    "ticket_member_added",
+    "ticket_member_removed",
+    "ticket_config_changed",
+    "ticket_auto_closed",
 )
 
 

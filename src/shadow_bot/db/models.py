@@ -741,3 +741,174 @@ class ServerLogEvent(Base):
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), nullable=False, index=True
     )
+
+
+class TicketSettings(TimestampMixin, Base):
+    """Per-guild ticketing rule defaults and panel location (v0.20.0)."""
+
+    __tablename__ = "ticket_settings"
+    __table_args__ = (
+        CheckConstraint("max_open_per_user >= 0", name="ck_ticket_settings_max_open_nonneg"),
+        CheckConstraint(
+            "inactivity_close_hours IS NULL OR inactivity_close_hours > 0",
+            name="ck_ticket_settings_inactivity_positive",
+        ),
+    )
+
+    guild_id: Mapped[int] = mapped_column(
+        BigInteger,
+        ForeignKey("guild_settings.guild_id", ondelete="CASCADE"),
+        primary_key=True,
+        autoincrement=False,
+    )
+    max_open_per_user: Mapped[int] = mapped_column(
+        Integer, default=1, server_default="1", nullable=False
+    )
+    opener_can_close: Mapped[bool] = mapped_column(
+        Boolean, default=True, server_default=text("true"), nullable=False
+    )
+    require_close_reason: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default=text("false"), nullable=False
+    )
+    inactivity_close_hours: Mapped[int | None] = mapped_column(Integer)
+    transcripts_enabled: Mapped[bool] = mapped_column(
+        Boolean, default=True, server_default=text("true"), nullable=False
+    )
+    transcript_channel_id: Mapped[int | None] = mapped_column(BigInteger)
+    dm_transcript_to_opener: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default=text("false"), nullable=False
+    )
+    welcome_message: Mapped[str | None] = mapped_column(String(1000))
+    panel_channel_id: Mapped[int | None] = mapped_column(BigInteger)
+    panel_message_id: Mapped[int | None] = mapped_column(BigInteger)
+
+
+class TicketType(TimestampMixin, Base):
+    """Per-guild ticket type with role visibility and optional rule overrides (v0.20.0)."""
+
+    __tablename__ = "ticket_types"
+    __table_args__ = (
+        UniqueConstraint("guild_id", "key", name="uq_ticket_types_guild_key"),
+        CheckConstraint("next_number >= 0", name="ck_ticket_types_next_number_nonneg"),
+        CheckConstraint(
+            "NOT enabled OR cardinality(manage_role_ids) > 0",
+            name="ck_ticket_types_enabled_has_managers",
+        ),
+        CheckConstraint(
+            "max_open_per_user IS NULL OR max_open_per_user >= 0",
+            name="ck_ticket_types_max_open_nonneg",
+        ),
+        CheckConstraint(
+            "inactivity_close_hours IS NULL OR inactivity_close_hours >= 0",
+            name="ck_ticket_types_inactivity_nonneg",
+        ),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    guild_id: Mapped[int] = mapped_column(
+        BigInteger,
+        ForeignKey("guild_settings.guild_id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    key: Mapped[str] = mapped_column(String(20), nullable=False)
+    label: Mapped[str] = mapped_column(String(80), nullable=False)
+    emoji: Mapped[str | None] = mapped_column(String(64))
+    description: Mapped[str] = mapped_column(
+        String(200), default="", server_default="", nullable=False
+    )
+    parent_category_id: Mapped[int | None] = mapped_column(BigInteger)
+    open_role_ids: Mapped[list[int]] = mapped_column(
+        ARRAY(BigInteger),
+        default=list,
+        server_default=text("'{}'::bigint[]"),
+        nullable=False,
+    )
+    manage_role_ids: Mapped[list[int]] = mapped_column(
+        ARRAY(BigInteger),
+        default=list,
+        server_default=text("'{}'::bigint[]"),
+        nullable=False,
+    )
+    next_number: Mapped[int] = mapped_column(Integer, default=0, server_default="0", nullable=False)
+    enabled: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default=text("false"), nullable=False
+    )
+
+    # Optional per-type rule overrides (NULL means inherit from ticket_settings).
+    max_open_per_user: Mapped[int | None] = mapped_column(Integer)
+    opener_can_close: Mapped[bool | None] = mapped_column(Boolean)
+    require_close_reason: Mapped[bool | None] = mapped_column(Boolean)
+    inactivity_close_hours: Mapped[int | None] = mapped_column(Integer)
+    transcripts_enabled: Mapped[bool | None] = mapped_column(Boolean)
+    transcript_channel_id: Mapped[int | None] = mapped_column(BigInteger)
+    dm_transcript_to_opener: Mapped[bool | None] = mapped_column(Boolean)
+    welcome_message: Mapped[str | None] = mapped_column(String(1000))
+
+
+class Ticket(Base):
+    """One private support ticket channel lifecycle record (v0.20.0).
+
+    No ticket message text is stored in the database; transcripts live only in Discord.
+    """
+
+    __tablename__ = "tickets"
+    __table_args__ = (
+        UniqueConstraint("type_id", "number", name="uq_tickets_type_number"),
+        CheckConstraint("number > 0", name="ck_tickets_number_positive"),
+        CheckConstraint(
+            "status IN ('open', 'closing', 'closed')",
+            name="ck_tickets_status_valid",
+        ),
+        Index("ix_tickets_guild_status", "guild_id", "status"),
+        Index(
+            "ix_tickets_closed_at",
+            "closed_at",
+            postgresql_where=text("status = 'closed'"),
+        ),
+        Index(
+            "ix_tickets_open_opener",
+            "guild_id",
+            "type_id",
+            "opener_user_id",
+            postgresql_where=text("status IN ('open', 'closing')"),
+        ),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    guild_id: Mapped[int] = mapped_column(
+        BigInteger,
+        ForeignKey("guild_settings.guild_id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    type_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("ticket_types.id", ondelete="RESTRICT"),
+        nullable=False,
+        index=True,
+    )
+    number: Mapped[int] = mapped_column(Integer, nullable=False)
+    channel_id: Mapped[int] = mapped_column(BigInteger, nullable=False, unique=True)
+    welcome_message_id: Mapped[int | None] = mapped_column(BigInteger)
+    opener_user_id: Mapped[int | None] = mapped_column(BigInteger)
+    added_user_ids: Mapped[list[int]] = mapped_column(
+        ARRAY(BigInteger),
+        default=list,
+        server_default=text("'{}'::bigint[]"),
+        nullable=False,
+    )
+    status: Mapped[str] = mapped_column(
+        String(16), default="open", server_default="open", nullable=False
+    )
+    opened_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+    last_activity_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+    inactivity_warned_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    closed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    closed_by_user_id: Mapped[int | None] = mapped_column(BigInteger)
+    close_reason: Mapped[str | None] = mapped_column(Text)
+    transcript_message_url: Mapped[str | None] = mapped_column(String(512))
