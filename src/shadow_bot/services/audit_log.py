@@ -20,6 +20,7 @@ from shadow_bot.domain.logging import (
     DEFAULT_ENABLED_CATEGORY_VALUES,
     OUTBOX_BATCH_SIZE,
     OUTBOX_MAX_ATTEMPTS,
+    OUTBOX_MAX_BATCHES_PER_TICK,
     PURGE_BATCH_SIZE,
     SETTINGS_CACHE_TTL_SECONDS,
     LogCategory,
@@ -215,67 +216,108 @@ class AuditLogService:
 
         return True
 
-    async def flush_outbox_batch(self, *, batch_size: int = OUTBOX_BATCH_SIZE) -> int:
-        """Deliver one batch of unposted ``audit_events`` rows to configured guild log channels."""
+    async def _flush_one_outbox_batch(self, *, batch_size: int) -> tuple[int, int]:
+        """Claim and deliver one batch, marking each event posted in its own short transaction.
+
+        Delivery is at-least-once: each event is marked ``posted_at`` immediately after its
+        Discord send succeeds, so a crash mid-batch replays at most the single post in flight.
+        Returns ``(claimed_count, marked_count)``.
+        """
         async with self.bot.database.sessions.begin() as session:
             claimed = await logging_db.claim_unposted_audit_events(session, limit=batch_size)
             if not claimed:
-                return 0
+                return 0, 0
 
             styles: dict[int, CurrencyStyle] = {}
-            mark_posted_ids: list[uuid.UUID] = []
-
+            items: list[tuple[uuid.UUID, int, AuditRow]] = []
             for event, actor_uid, subject_uid in claimed:
-                settings = await self.get_settings(event.guild_id)
-                channel_id = (
-                    settings.category_channels.get(LogCategory.BOT_ACTIONS.value)
-                    if is_category_enabled(LogCategory.BOT_ACTIONS, settings.enabled_categories)
-                    else None
-                )
-                if channel_id is None:
-                    mark_posted_ids.append(event.id)
-                    self._outbox_attempts.pop(event.id, None)
-                    continue
-
-                style = styles.get(event.guild_id)
-                if style is None:
+                if event.guild_id not in styles:
                     guild_settings = await economy_db.get_settings(session, event.guild_id)
-                    style = (
+                    styles[event.guild_id] = (
                         CurrencyStyle.from_settings(guild_settings)
                         if guild_settings is not None
                         else DEFAULT_CURRENCY_STYLE
                     )
-                    styles[event.guild_id] = style
-
-                row = AuditRow(
-                    event_type=event.event_type,
-                    succeeded=event.succeeded,
-                    details=dict(event.details or {}),
-                    created_at=event.created_at,
-                    actor_user_id=actor_uid,
-                    subject_user_id=subject_uid,
+                items.append(
+                    (
+                        event.id,
+                        event.guild_id,
+                        AuditRow(
+                            event_type=event.event_type,
+                            succeeded=event.succeeded,
+                            details=dict(event.details or {}),
+                            created_at=event.created_at,
+                            actor_user_id=actor_uid,
+                            subject_user_id=subject_uid,
+                        ),
+                    )
                 )
-                spec = build_bot_action_embed_spec(row, style)
-                sent = await self._send_embed(channel_id, spec)
-                if sent:
-                    mark_posted_ids.append(event.id)
-                    self._outbox_attempts.pop(event.id, None)
-                else:
-                    attempts = self._outbox_attempts.get(event.id, 0) + 1
-                    self._outbox_attempts[event.id] = attempts
-                    if attempts >= OUTBOX_MAX_ATTEMPTS:
-                        LOGGER.warning(
-                            "Giving up on audit event %s for guild %s after %s failed attempts",
-                            event.id,
-                            event.guild_id,
-                            attempts,
-                        )
-                        mark_posted_ids.append(event.id)
-                        self._outbox_attempts.pop(event.id, None)
 
-            if mark_posted_ids:
-                await logging_db.mark_audit_events_posted(session, mark_posted_ids)
-            return len(mark_posted_ids)
+        marked_count = 0
+        no_channel_ids: list[uuid.UUID] = []
+
+        for event_id, guild_id, row in items:
+            settings = await self.get_settings(guild_id)
+            channel_id = (
+                settings.category_channels.get(LogCategory.BOT_ACTIONS.value)
+                if is_category_enabled(LogCategory.BOT_ACTIONS, settings.enabled_categories)
+                else None
+            )
+            if channel_id is None:
+                no_channel_ids.append(event_id)
+                self._outbox_attempts.pop(event_id, None)
+                continue
+
+            spec = build_bot_action_embed_spec(row, styles[guild_id])
+            sent = await self._send_embed(channel_id, spec)
+            should_mark = False
+            if sent:
+                should_mark = True
+                self._outbox_attempts.pop(event_id, None)
+            else:
+                attempts = self._outbox_attempts.get(event_id, 0) + 1
+                self._outbox_attempts[event_id] = attempts
+                if attempts >= OUTBOX_MAX_ATTEMPTS:
+                    LOGGER.warning(
+                        "Giving up on audit event %s for guild %s after %s failed attempts",
+                        event_id,
+                        guild_id,
+                        attempts,
+                    )
+                    should_mark = True
+                    self._outbox_attempts.pop(event_id, None)
+
+            if should_mark:
+                async with self.bot.database.sessions.begin() as mark_session:
+                    await logging_db.mark_audit_events_posted(mark_session, [event_id])
+                marked_count += 1
+
+        if no_channel_ids:
+            async with self.bot.database.sessions.begin() as mark_session:
+                await logging_db.mark_audit_events_posted(mark_session, no_channel_ids)
+            marked_count += len(no_channel_ids)
+
+        return len(items), marked_count
+
+    async def flush_outbox_batch(self, *, batch_size: int = OUTBOX_BATCH_SIZE) -> int:
+        """Deliver one batch of unposted ``audit_events`` rows to configured guild log channels."""
+        _claimed, marked = await self._flush_one_outbox_batch(batch_size=batch_size)
+        return marked
+
+    async def flush_outbox(
+        self,
+        *,
+        batch_size: int = OUTBOX_BATCH_SIZE,
+        max_batches: int = OUTBOX_MAX_BATCHES_PER_TICK,
+    ) -> int:
+        """Drain up to ``max_batches`` outbox batches in a single tick."""
+        total_marked = 0
+        for _ in range(max_batches):
+            claimed, marked = await self._flush_one_outbox_batch(batch_size=batch_size)
+            total_marked += marked
+            if claimed == 0 or marked == 0 or claimed < batch_size:
+                break
+        return total_marked
 
     async def run_retention_purge(self, *, batch_size: int = PURGE_BATCH_SIZE) -> tuple[int, int]:
         """Purge expired server_log_events (15d) and audit_events (365d) in bounded batches."""

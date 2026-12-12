@@ -897,7 +897,7 @@ class LoggingCog(commands.Cog):
     @tasks.loop(seconds=15)
     async def outbox_loop(self) -> None:
         try:
-            await self.service.flush_outbox_batch()
+            await self.service.flush_outbox()
         except Exception:
             LOGGER.exception("Audit outbox flush failed")
 

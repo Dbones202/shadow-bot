@@ -947,3 +947,70 @@ async def test_search_unified_audit_actor_filter_includes_metadata_fallback_sql(
     assert "actor_user_id" in compiled
     assert "coalesce" in compiled.lower()
     assert "metadata ->>" in compiled.lower()
+
+
+@pytest.mark.asyncio
+async def test_outbox_marks_each_event_immediately_after_send_and_drains_up_to_ten_batches() -> (
+    None
+):
+    bot = _make_bot()
+    service = AuditLogService(bot)  # type: ignore[arg-type]
+    settings = CachedLogSettings(
+        enabled_categories=frozenset({"bot_actions"}),
+        category_channels={"bot_actions": 555},
+        message_content_mode=MessageContentMode.DATABASE,
+        ignored_channel_ids=frozenset(),
+        media_log_channel_id=None,
+    )
+
+    def _ev(idx: int):
+        return (
+            SimpleNamespace(
+                id=uuid.uuid4(),
+                guild_id=100,
+                event_type="media_requested",
+                succeeded=True,
+                details={"title": f"Movie {idx}"},
+                created_at=NOW,
+            ),
+            1,
+            None,
+        )
+
+    # First verify per-event marking: 2 events in one batch -> 2 separate mark calls.
+    e1, e2 = _ev(1), _ev(2)
+    mark_mock = AsyncMock(return_value=1)
+    with (
+        patch.object(service, "get_settings", AsyncMock(return_value=settings)),
+        patch.object(service, "_send_embed", AsyncMock(return_value=True)),
+        patch(
+            "shadow_bot.services.audit_log.economy_db.get_settings",
+            AsyncMock(return_value=None),
+        ),
+        patch(
+            "shadow_bot.services.audit_log.logging_db.claim_unposted_audit_events",
+            AsyncMock(return_value=[e1, e2]),
+        ),
+        patch("shadow_bot.services.audit_log.logging_db.mark_audit_events_posted", mark_mock),
+    ):
+        assert await service.flush_outbox_batch(batch_size=2) == 2
+        assert mark_mock.await_count == 2
+        assert mark_mock.await_args_list[0].args[1] == [e1[0].id]
+        assert mark_mock.await_args_list[1].args[1] == [e2[0].id]
+
+    # Second verify flush_outbox caps at 10 batches per tick when backlog stays full.
+    claim_mock = AsyncMock(side_effect=lambda _s, limit=25: [_ev(i) for i in range(limit)])
+    mark_mock.reset_mock()
+    with (
+        patch.object(service, "get_settings", AsyncMock(return_value=settings)),
+        patch.object(service, "_send_embed", AsyncMock(return_value=True)),
+        patch(
+            "shadow_bot.services.audit_log.economy_db.get_settings",
+            AsyncMock(return_value=None),
+        ),
+        patch("shadow_bot.services.audit_log.logging_db.claim_unposted_audit_events", claim_mock),
+        patch("shadow_bot.services.audit_log.logging_db.mark_audit_events_posted", mark_mock),
+    ):
+        total = await service.flush_outbox(batch_size=2, max_batches=10)
+        assert total == 20
+        assert claim_mock.await_count == 10
