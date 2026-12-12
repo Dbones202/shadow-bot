@@ -371,6 +371,13 @@ def format_audit_line(row: AuditRow, style: CurrencyStyle) -> str:
         qty = _int_detail(row.details, "quantity") or 1
         item_desc = f"{qty}× {item_name}" if qty > 1 else item_name
         body = f"**Store item used** · {actor} · {item_desc}"
+    elif row.event_type == "store_use_refunded":
+        item_name = str(row.details.get("item_name") or "item")
+        qty = _int_detail(row.details, "quantity") or 1
+        item_desc = f"{qty}× {item_name}" if qty > 1 else item_name
+        reason = str(row.details.get("reason") or "")
+        reason_note = f" ({reason[:120]})" if reason else ""
+        body = f"**Store item refunded** · {actor} · {item_desc}{reason_note}"
     else:
         label = row.event_type.replace("_", " ").title()
         status = "ok" if row.succeeded else "denied"

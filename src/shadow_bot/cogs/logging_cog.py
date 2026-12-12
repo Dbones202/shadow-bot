@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Any
 import discord
 from discord import app_commands
 from discord.ext import commands, tasks
+from sqlalchemy.exc import SQLAlchemyError
 
 from shadow_bot.cogs._permissions import resolve_capability
 from shadow_bot.db import economy as economy_db
@@ -1098,13 +1099,37 @@ class LoggingCog(commands.Cog):
         )
 
     @commands.Cog.listener()
+    async def on_guild_remove(self, guild: discord.Guild) -> None:
+        self.service.forget_guild(guild.id)
+
+    async def _is_own_log_post(
+        self,
+        guild_id: int,
+        channel_id: int,
+        message_id: int,
+        *,
+        cached_message: discord.Message | None = None,
+        raw_author_id: int | None = None,
+    ) -> bool:
+        """Return True if this event refers to one of Shadow Bot's own log-channel posts."""
+        bot_uid = self.bot.user.id if self.bot.user is not None else None
+        if cached_message is not None:
+            if bot_uid is None or cached_message.author.id != bot_uid:
+                return False
+            return await self.service.is_configured_log_channel(guild_id, channel_id)
+
+        if self.service.is_own_log_message(message_id):
+            return True
+        if bot_uid is not None and raw_author_id == bot_uid:
+            return await self.service.is_configured_log_channel(guild_id, channel_id)
+        return False
+
+    @commands.Cog.listener()
     async def on_raw_message_edit(self, payload: discord.RawMessageUpdateEvent) -> None:
         if payload.guild_id is None:
             return
         guild = self.bot.get_guild(payload.guild_id)
         if guild is None:
-            return
-        if await self.service.is_configured_log_channel(guild.id, payload.channel_id):
             return
 
         cached = payload.cached_message
@@ -1121,6 +1146,15 @@ class LoggingCog(commands.Cog):
                 except (TypeError, ValueError):
                     author_id = None
                 is_bot = bool(raw_author.get("bot"))
+
+        if await self._is_own_log_post(
+            guild.id,
+            payload.channel_id,
+            payload.message_id,
+            cached_message=cached,
+            raw_author_id=author_id,
+        ):
+            return
 
         after_text = payload.data.get("content")
         details: dict[str, Any] = {"message_id": payload.message_id, "is_bot": is_bot}
@@ -1173,10 +1207,15 @@ class LoggingCog(commands.Cog):
         guild = self.bot.get_guild(payload.guild_id)
         if guild is None:
             return
-        if await self.service.is_configured_log_channel(guild.id, payload.channel_id):
-            return
 
         cached = payload.cached_message
+        if await self._is_own_log_post(
+            guild.id,
+            payload.channel_id,
+            payload.message_id,
+            cached_message=cached,
+        ):
+            return
         author_id = cached.author.id if cached is not None else None
         is_bot = cached.author.bot if cached is not None else False
 
@@ -1211,14 +1250,30 @@ class LoggingCog(commands.Cog):
         guild = self.bot.get_guild(payload.guild_id)
         if guild is None:
             return
+        message_ids = list(payload.message_ids)
         if await self.service.is_configured_log_channel(guild.id, payload.channel_id):
-            return
+            bot_uid = self.bot.user.id if self.bot.user is not None else None
+            cached_by_id = {m.id: m for m in (getattr(payload, "cached_messages", None) or ())}
+            message_ids = [
+                mid
+                for mid in message_ids
+                if not (
+                    self.service.is_own_log_message(mid)
+                    or (
+                        mid in cached_by_id
+                        and bot_uid is not None
+                        and cached_by_id[mid].author.id == bot_uid
+                    )
+                )
+            ]
+            if not message_ids:
+                return
         await self.service.record_server_event(
             guild,
             LogCategory.MESSAGES,
             "message_bulk_delete",
             channel_id=payload.channel_id,
-            details={"count": len(payload.message_ids)},
+            details={"count": len(message_ids)},
         )
 
     @commands.Cog.listener()
@@ -1314,7 +1369,18 @@ class LoggingCog(commands.Cog):
             and after.channel is not None
             and before.channel.id != after.channel.id
         ):
-            settings = await self.service.get_settings(member.guild.id)
+            try:
+                settings = await self.service.get_settings(member.guild.id)
+            except SQLAlchemyError as exc:
+                orig = getattr(exc, "orig", None)
+                LOGGER.warning(
+                    "Failed to load log settings for guild=%s category=voice "
+                    "event_type=voice_move error=%s sqlstate=%s",
+                    member.guild.id,
+                    type(exc).__name__,
+                    getattr(orig, "sqlstate", None),
+                )
+                return
             if before.channel.id in settings.ignored_channel_ids:
                 return
             await self.service.record_server_event(

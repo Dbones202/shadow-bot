@@ -6,6 +6,7 @@ import io
 import logging
 import time
 import uuid
+from collections import OrderedDict
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -38,6 +39,8 @@ if TYPE_CHECKING:
     from shadow_bot.bot import EconomyBot
 
 LOGGER = logging.getLogger(__name__)
+_MAX_POSTED_MESSAGE_IDS = 10_000
+_PG_FK_VIOLATION_SQLSTATE = "23503"
 
 _COLOR_MAP: dict[str, discord.Color] = {
     "info": discord.Color.blurple(),
@@ -108,11 +111,30 @@ class AuditLogService:
         self._cache_generation: dict[int, int] = {}
         self._ensured_guilds: set[int] = set()
         self._outbox_attempts: dict[uuid.UUID, int] = {}
+        self._posted_log_message_ids: OrderedDict[int, None] = OrderedDict()
 
     def invalidate(self, guild_id: int) -> None:
         """Drop a guild's cached logging settings after a `/logging` mutation."""
         self._cache_generation[guild_id] = self._cache_generation.get(guild_id, 0) + 1
         self._cache.pop(guild_id, None)
+
+    def forget_guild(self, guild_id: int) -> None:
+        """Clear cached settings and parent-row state when the bot leaves a guild."""
+        self._ensured_guilds.discard(guild_id)
+        self.invalidate(guild_id)
+
+    def _record_posted_message(self, message: Any) -> None:
+        msg_id = getattr(message, "id", None)
+        if not isinstance(msg_id, int):
+            return
+        self._posted_log_message_ids[msg_id] = None
+        self._posted_log_message_ids.move_to_end(msg_id)
+        while len(self._posted_log_message_ids) > _MAX_POSTED_MESSAGE_IDS:
+            self._posted_log_message_ids.popitem(last=False)
+
+    def is_own_log_message(self, message_id: int) -> bool:
+        """Return True if ``message_id`` was recently posted by this bot to a log channel."""
+        return message_id in self._posted_log_message_ids
 
     @staticmethod
     def _snapshot_from_row(row: Any) -> CachedLogSettings:
@@ -171,7 +193,18 @@ class AuditLogService:
         """Return True if ``channel_id`` is a configured log channel for ``guild_id``."""
         if channel_id is None:
             return False
-        settings = await self.get_settings(guild_id)
+        try:
+            settings = await self.get_settings(guild_id)
+        except SQLAlchemyError as exc:
+            err_name, sqlstate = _db_error_summary(exc)
+            LOGGER.warning(
+                "Failed to load log settings for guild=%s category=messages "
+                "event_type=log_channel_check error=%s sqlstate=%s",
+                guild_id,
+                err_name,
+                sqlstate,
+            )
+            return False
         return channel_id in settings.category_channels.values()
 
     async def _resolve_channel(self, channel_id: int) -> discord.abc.Messageable | None:
@@ -193,7 +226,8 @@ class AuditLogService:
         embed = embed_from_spec(spec)
         if spec.attachment is None:
             try:
-                await channel.send(embed=embed, allowed_mentions=allowed)
+                msg = await channel.send(embed=embed, allowed_mentions=allowed)
+                self._record_posted_message(msg)
                 return True
             except discord.HTTPException as exc:
                 LOGGER.warning(
@@ -208,7 +242,8 @@ class AuditLogService:
             filename=spec.attachment.filename,
         )
         try:
-            await channel.send(embed=embed, file=file_obj, allowed_mentions=allowed)
+            msg = await channel.send(embed=embed, file=file_obj, allowed_mentions=allowed)
+            self._record_posted_message(msg)
             return True
         except discord.HTTPException as exc:
             LOGGER.warning(
@@ -219,9 +254,11 @@ class AuditLogService:
             )
 
         try:
-            await channel.send(embed=embed, allowed_mentions=allowed)
+            msg = await channel.send(embed=embed, allowed_mentions=allowed)
+            self._record_posted_message(msg)
             for chunk in _chunk_fallback_content(spec.attachment.content):
-                await channel.send(f"```\n{chunk}\n```", allowed_mentions=allowed)
+                part_msg = await channel.send(f"```\n{chunk}\n```", allowed_mentions=allowed)
+                self._record_posted_message(part_msg)
             return True
         except discord.HTTPException as exc:
             LOGGER.warning(
@@ -267,39 +304,43 @@ class AuditLogService:
 
         event_details = dict(details or {})
         stored_content = content_for_storage(settings.message_content_mode, content)
-        needs_ensure = guild.id not in self._ensured_guilds
 
-        try:
-            async with self.bot.database.sessions.begin() as session:
+        for attempt in range(2):
+            needs_ensure = guild.id not in self._ensured_guilds
+            try:
+                async with self.bot.database.sessions.begin() as session:
+                    if needs_ensure:
+                        await logging_db.get_or_create_log_settings(session, guild.id)
+                    await logging_db.insert_server_log_event(
+                        session,
+                        guild.id,
+                        category=cat,
+                        event_type=event_type,
+                        actor_user_id=actor_id,
+                        subject_user_id=subject_id,
+                        channel_id=channel_id,
+                        details=event_details,
+                        content=stored_content,
+                        ensure_parent=False,
+                    )
                 if needs_ensure:
-                    await logging_db.get_or_create_log_settings(session, guild.id)
-                await logging_db.insert_server_log_event(
-                    session,
+                    self._ensured_guilds.add(guild.id)
+                break
+            except SQLAlchemyError as exc:
+                err_name, sqlstate = _db_error_summary(exc)
+                if attempt == 0 and sqlstate == _PG_FK_VIOLATION_SQLSTATE:
+                    self._ensured_guilds.discard(guild.id)
+                    continue
+                LOGGER.warning(
+                    "Failed to persist server event guild=%s category=%s event_type=%s "
+                    "error=%s sqlstate=%s",
                     guild.id,
-                    category=cat,
-                    event_type=event_type,
-                    actor_user_id=actor_id,
-                    subject_user_id=subject_id,
-                    channel_id=channel_id,
-                    details=event_details,
-                    content=stored_content,
-                    ensure_parent=False,
+                    cat.value,
+                    event_type,
+                    err_name,
+                    sqlstate,
                 )
-        except SQLAlchemyError as exc:
-            err_name, sqlstate = _db_error_summary(exc)
-            LOGGER.warning(
-                "Failed to persist server event guild=%s category=%s event_type=%s "
-                "error=%s sqlstate=%s",
-                guild.id,
-                cat.value,
-                event_type,
-                err_name,
-                sqlstate,
-            )
-            return False
-
-        if needs_ensure:
-            self._ensured_guilds.add(guild.id)
+                return False
 
         target_channel_id = settings.category_channels.get(cat.value)
         if target_channel_id is not None:

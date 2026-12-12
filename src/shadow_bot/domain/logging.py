@@ -59,6 +59,7 @@ BOT_ACTION_NEW_EVENT_TYPES: tuple[str, ...] = (
     "media_issue_reported",
     "store_purchase",
     "store_use",
+    "store_use_refunded",
 )
 
 

@@ -1124,30 +1124,87 @@ async def test_attachment_only_message_edit_is_logged_and_rendered() -> None:
 
 
 @pytest.mark.asyncio
-async def test_message_events_in_configured_log_channel_are_ignored() -> None:
+async def test_log_channel_filter_skips_only_own_posts_and_handles_db_errors() -> None:
+    from sqlalchemy.exc import OperationalError
+
     bot = _make_bot(enable_message_content_intent=True)
+    bot.user = SimpleNamespace(id=999, bot=True)
     guild = SimpleNamespace(id=100)
     bot.get_guild = MagicMock(return_value=guild)
     cog = LoggingCog(bot)  # type: ignore[arg-type]
+
+    # Record an uncached bot post ID as if _send_embed sent it.
+    cog.service._record_posted_message(SimpleNamespace(id=7001))
 
     record_mock = AsyncMock()
     with (
         patch.object(cog.service, "is_configured_log_channel", AsyncMock(return_value=True)),
         patch.object(cog.service, "record_server_event", record_mock),
     ):
+        # 1) Cached message by Shadow Bot in log channel -> skipped.
+        own_cached = SimpleNamespace(
+            author=SimpleNamespace(id=999, bot=True), content="log embed", attachments=[]
+        )
         await cog.on_raw_message_edit(
             SimpleNamespace(
-                guild_id=100, channel_id=555, message_id=1, cached_message=None, data={}
+                guild_id=100,
+                channel_id=555,
+                message_id=1,
+                cached_message=own_cached,
+                data={"content": "log embed updated"},
             )  # type: ignore[arg-type]
         )
         await cog.on_raw_message_delete(
-            SimpleNamespace(guild_id=100, channel_id=555, message_id=2, cached_message=None)  # type: ignore[arg-type]
-        )
-        await cog.on_raw_bulk_message_delete(
-            SimpleNamespace(guild_id=100, channel_id=555, message_ids={3, 4})  # type: ignore[arg-type]
+            SimpleNamespace(guild_id=100, channel_id=555, message_id=2, cached_message=own_cached)  # type: ignore[arg-type]
         )
 
-    assert record_mock.await_count == 0
+        # 2) Uncached message whose id was posted by Shadow Bot -> skipped.
+        await cog.on_raw_message_delete(
+            SimpleNamespace(guild_id=100, channel_id=555, message_id=7001, cached_message=None)  # type: ignore[arg-type]
+        )
+        await cog.on_raw_bulk_message_delete(
+            SimpleNamespace(guild_id=100, channel_id=555, message_ids={7001}, cached_messages=())  # type: ignore[arg-type]
+        )
+        assert record_mock.await_count == 0
+
+        # 3) Another human's message in a log channel -> logged normally.
+        human_cached = SimpleNamespace(
+            author=SimpleNamespace(id=42, bot=False), content="hello admins", attachments=[]
+        )
+        await cog.on_raw_message_delete(
+            SimpleNamespace(guild_id=100, channel_id=555, message_id=3, cached_message=human_cached)  # type: ignore[arg-type]
+        )
+        assert record_mock.await_count == 1
+        assert record_mock.await_args.kwargs["content"]["content"] == "hello admins"
+
+        # 4) Another bot's message in a log channel -> logged with D4 abbreviation.
+        other_bot_cached = SimpleNamespace(
+            author=SimpleNamespace(id=888, bot=True), content="X" * 150, attachments=[]
+        )
+        await cog.on_raw_message_delete(
+            SimpleNamespace(
+                guild_id=100, channel_id=555, message_id=4, cached_message=other_bot_cached
+            )  # type: ignore[arg-type]
+        )
+        assert record_mock.await_count == 2
+        bot_content = record_mock.await_args.kwargs["content"]
+        assert bot_content["abbreviated"] is True
+        assert len(bot_content["content"]) == 101
+
+    # 5) DB error during is_configured_log_channel must not escape listener.
+    with (
+        patch.object(
+            cog.service,
+            "get_settings",
+            AsyncMock(side_effect=OperationalError("SELECT", {}, Exception("db down"))),
+        ),
+        patch.object(cog.service, "record_server_event", AsyncMock()) as rec_after_err,
+    ):
+        assert await cog.service.is_configured_log_channel(100, 555) is False
+        await cog.on_raw_message_delete(
+            SimpleNamespace(guild_id=100, channel_id=555, message_id=9, cached_message=own_cached)  # type: ignore[arg-type]
+        )
+        assert rec_after_err.await_count == 1
 
 
 @pytest.mark.asyncio
@@ -1365,3 +1422,109 @@ async def test_record_server_event_does_not_leak_message_content_into_logs(
     assert "event_type=message_delete" in full_log
     assert "OperationalError" in full_log
     assert "57P01" in full_log
+
+
+@pytest.mark.asyncio
+async def test_store_use_refunded_records_failed_audit_event_and_renders() -> None:
+    from shadow_bot.db import store as store_db
+    from shadow_bot.domain.amounts import CurrencyStyle
+    from shadow_bot.domain.history import AuditRow, format_audit_line
+    from shadow_bot.domain.logging import category_for_event_type
+
+    assert category_for_event_type("store_use_refunded") is LogCategory.BOT_ACTIONS
+
+    item_id = uuid.uuid4()
+    corr_id = uuid.uuid4()
+    account = SimpleNamespace(id=uuid.uuid4())
+    session = SimpleNamespace(execute=AsyncMock(), add=MagicMock())
+    audit_mock = AsyncMock()
+
+    with (
+        patch("shadow_bot.db.store.get_or_create_account", AsyncMock(return_value=account)),
+        patch("shadow_bot.db.store.record_bot_audit_event", audit_mock),
+    ):
+        await store_db.refund_consumed_item(
+            session,  # type: ignore[arg-type]
+            100,
+            42,
+            item_id,
+            quantity=1,
+            item_name="VIP Pass",
+            effect_type="grant_role",
+            reason="Forbidden: Missing Permissions",
+            correlation_id=corr_id,
+        )
+
+    audit_mock.assert_awaited_once()
+    assert audit_mock.await_args.args[0] is session
+    assert audit_mock.await_args.kwargs["event_type"] == "store_use_refunded"
+    assert audit_mock.await_args.kwargs["succeeded"] is False
+    details = audit_mock.await_args.kwargs["details"]
+    assert details["correlation_id"] == str(corr_id)
+    assert details["item_name"] == "VIP Pass"
+    assert details["effect_type"] == "grant_role"
+    assert details["reason"] == "Forbidden: Missing Permissions"
+
+    style = CurrencyStyle(symbol="$", singular="coin", plural="coins")
+    line = format_audit_line(
+        AuditRow(
+            event_type="store_use_refunded",
+            succeeded=False,
+            details=details,
+            created_at=NOW,
+            actor_user_id=42,
+            subject_user_id=42,
+        ),
+        style,
+    )
+    assert "Store item refunded" in line
+    assert "VIP Pass" in line
+    assert "Missing Permissions" in line
+
+
+@pytest.mark.asyncio
+async def test_record_server_event_recovers_from_fk_violation_and_guild_remove_clears_cache() -> (
+    None
+):
+    from sqlalchemy.exc import IntegrityError
+
+    bot = _make_bot()
+    cog = LoggingCog(bot)  # type: ignore[arg-type]
+    service = cog.service
+    guild = SimpleNamespace(id=100)
+    settings = CachedLogSettings.defaults()
+
+    # Simulate stale _ensured_guilds cache after parent row was deleted.
+    service._ensured_guilds.add(100)
+
+    class _FkOrig(Exception):
+        sqlstate = "23503"
+
+    fk_err = IntegrityError("INSERT", {}, _FkOrig("fk violation"))
+    insert_mock = AsyncMock(side_effect=[fk_err, None])
+    ensure_mock = AsyncMock()
+
+    with (
+        patch.object(service, "get_settings", AsyncMock(return_value=settings)),
+        patch(
+            "shadow_bot.services.audit_log.logging_db.get_or_create_log_settings",
+            ensure_mock,
+        ),
+        patch(
+            "shadow_bot.services.audit_log.logging_db.insert_server_log_event",
+            insert_mock,
+        ),
+    ):
+        ok = await service.record_server_event(
+            guild, LogCategory.MEMBERS, "member_join", subject_id=42
+        )
+
+    assert ok is True
+    assert ensure_mock.await_count == 1
+    assert insert_mock.await_count == 2
+    assert 100 in service._ensured_guilds
+
+    # on_guild_remove clears both _ensured_guilds and _cache.
+    await cog.on_guild_remove(guild)  # type: ignore[arg-type]
+    assert 100 not in service._ensured_guilds
+    assert 100 not in service._cache

@@ -478,3 +478,47 @@ async def test_store_purchase_and_use_create_bot_action_audit_events(sessions) -
         )
         assert [r.event_type for r in rows] == ["store_purchase", "store_use"]
         assert all(r.actor_user_id == ALICE and r.posted_at is None for r in rows)
+
+
+async def test_record_server_event_recovers_after_parent_guild_settings_deleted(sessions) -> None:
+    from types import SimpleNamespace
+
+    from shadow_bot.services.audit_log import AuditLogService
+
+    fake_bot = SimpleNamespace(
+        database=SimpleNamespace(sessions=sessions),
+        get_channel=lambda _cid: None,
+    )
+    service = AuditLogService(fake_bot)  # type: ignore[arg-type]
+    guild = SimpleNamespace(id=NEW_GUILD)
+
+    # First event creates parent guild_settings + guild_log_settings and caches NEW_GUILD.
+    assert (
+        await service.record_server_event(
+            guild, LogCategory.MEMBERS, "member_join", subject_id=ALICE
+        )
+        is True
+    )
+    assert NEW_GUILD in service._ensured_guilds
+
+    # Delete parent row out-of-band so the cached _ensured_guilds entry is now stale.
+    async with sessions.begin() as session:
+        await session.execute(delete(GuildSettings).where(GuildSettings.guild_id == NEW_GUILD))
+
+    # Next insert hits FK 23503, re-ensures parent rows, retries once, and succeeds.
+    assert (
+        await service.record_server_event(guild, LogCategory.MEMBERS, "member_join", subject_id=BOB)
+        is True
+    )
+
+    async with sessions() as session:
+        rows = (
+            (
+                await session.execute(
+                    select(ServerLogEvent).where(ServerLogEvent.guild_id == NEW_GUILD)
+                )
+            )
+            .scalars()
+            .all()
+        )
+        assert [r.subject_user_id for r in rows] == [BOB]
