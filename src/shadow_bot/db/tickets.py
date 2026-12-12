@@ -444,7 +444,10 @@ async def set_ticket_welcome_message_id(
 
 
 async def get_ticket(session: AsyncSession, ticket_id: uuid.UUID) -> Ticket | None:
-    return await session.get(Ticket, ticket_id)
+    # populate_existing: fenced bulk UPDATEs with SQL expressions (array_append,
+    # coalesce) expire the identity-map copy; reload eagerly so callers never
+    # trigger a lazy refresh outside the async greenlet.
+    return await session.get(Ticket, ticket_id, populate_existing=True)
 
 
 async def get_ticket_by_channel(session: AsyncSession, channel_id: int) -> Ticket | None:
