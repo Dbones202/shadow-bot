@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 import discord
+from sqlalchemy.exc import SQLAlchemyError
 
 from shadow_bot.db import economy as economy_db
 from shadow_bot.db import logging as logging_db
@@ -90,12 +91,27 @@ class AuditLogService:
         self._cache_ttl = cache_ttl
         self._cache: dict[int, tuple[float, CachedLogSettings]] = {}
         self._cache_generation: dict[int, int] = {}
+        self._ensured_guilds: set[int] = set()
         self._outbox_attempts: dict[uuid.UUID, int] = {}
 
     def invalidate(self, guild_id: int) -> None:
         """Drop a guild's cached logging settings after a `/logging` mutation."""
         self._cache_generation[guild_id] = self._cache_generation.get(guild_id, 0) + 1
         self._cache.pop(guild_id, None)
+
+    @staticmethod
+    def _snapshot_from_row(row: Any) -> CachedLogSettings:
+        if row is None:
+            return CachedLogSettings.defaults()
+        return CachedLogSettings(
+            enabled_categories=frozenset(row.enabled_categories or ()),
+            category_channels={k: int(v) for k, v in (row.category_channels or {}).items()},
+            message_content_mode=MessageContentMode(row.message_content_mode),
+            ignored_channel_ids=frozenset(int(cid) for cid in (row.ignored_channel_ids or ())),
+            media_log_channel_id=(
+                int(row.media_log_channel_id) if row.media_log_channel_id is not None else None
+            ),
+        )
 
     async def get_settings(self, guild_id: int) -> CachedLogSettings:
         """Read a guild's logging settings through a short-lived in-memory cache."""
@@ -108,19 +124,25 @@ class AuditLogService:
         async with self.bot.database.sessions() as session:
             row = await logging_db.get_log_settings(session, guild_id)
 
-        if row is None:
-            snapshot = CachedLogSettings.defaults()
-        else:
-            snapshot = CachedLogSettings(
-                enabled_categories=frozenset(row.enabled_categories or ()),
-                category_channels={k: int(v) for k, v in (row.category_channels or {}).items()},
-                message_content_mode=MessageContentMode(row.message_content_mode),
-                ignored_channel_ids=frozenset(int(cid) for cid in (row.ignored_channel_ids or ())),
-                media_log_channel_id=(
-                    int(row.media_log_channel_id) if row.media_log_channel_id is not None else None
-                ),
-            )
+        if row is not None:
+            self._ensured_guilds.add(guild_id)
+        snapshot = self._snapshot_from_row(row)
 
+        if self._cache_generation.get(guild_id, 0) == generation:
+            self._cache[guild_id] = (time.monotonic() + self._cache_ttl, snapshot)
+        return snapshot
+
+    async def ensure_settings(self, guild_id: int) -> CachedLogSettings:
+        """Fetch settings, creating the default ``guild_log_settings`` row on first use."""
+        if guild_id in self._ensured_guilds:
+            return await self.get_settings(guild_id)
+
+        generation = self._cache_generation.get(guild_id, 0)
+        async with self.bot.database.sessions.begin() as session:
+            row = await logging_db.get_or_create_log_settings(session, guild_id)
+
+        self._ensured_guilds.add(guild_id)
+        snapshot = self._snapshot_from_row(row)
         if self._cache_generation.get(guild_id, 0) == generation:
             self._cache[guild_id] = (time.monotonic() + self._cache_ttl, snapshot)
         return snapshot
@@ -177,7 +199,17 @@ class AuditLogService:
     ) -> bool:
         """Persist a server event (if enabled & not ignored) and post it to its log channel."""
         cat = category if isinstance(category, LogCategory) else LogCategory(category)
-        settings = await self.get_settings(guild.id)
+        try:
+            settings = await self.get_settings(guild.id)
+        except SQLAlchemyError as exc:
+            LOGGER.warning(
+                "Failed to load log settings for guild=%s category=%s event_type=%s: %s",
+                guild.id,
+                cat.value,
+                event_type,
+                exc,
+            )
+            return False
 
         if not is_category_enabled(cat, settings.enabled_categories):
             return False
@@ -186,19 +218,36 @@ class AuditLogService:
 
         event_details = dict(details or {})
         stored_content = content_for_storage(settings.message_content_mode, content)
+        needs_ensure = guild.id not in self._ensured_guilds
 
-        async with self.bot.database.sessions.begin() as session:
-            await logging_db.insert_server_log_event(
-                session,
+        try:
+            async with self.bot.database.sessions.begin() as session:
+                if needs_ensure:
+                    await logging_db.get_or_create_log_settings(session, guild.id)
+                await logging_db.insert_server_log_event(
+                    session,
+                    guild.id,
+                    category=cat,
+                    event_type=event_type,
+                    actor_user_id=actor_id,
+                    subject_user_id=subject_id,
+                    channel_id=channel_id,
+                    details=event_details,
+                    content=stored_content,
+                    ensure_parent=False,
+                )
+        except SQLAlchemyError as exc:
+            LOGGER.warning(
+                "Failed to persist server event guild=%s category=%s event_type=%s: %s",
                 guild.id,
-                category=cat,
-                event_type=event_type,
-                actor_user_id=actor_id,
-                subject_user_id=subject_id,
-                channel_id=channel_id,
-                details=event_details,
-                content=stored_content,
+                cat.value,
+                event_type,
+                exc,
             )
+            return False
+
+        if needs_ensure:
+            self._ensured_guilds.add(guild.id)
 
         target_channel_id = settings.category_channels.get(cat.value)
         if target_channel_id is not None:

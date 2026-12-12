@@ -255,9 +255,11 @@ async def insert_server_log_event(
     channel_id: int | None = None,
     details: dict[str, Any] | None = None,
     content: dict[str, Any] | None = None,
+    ensure_parent: bool = True,
 ) -> ServerLogEvent:
     """Persist one server-event row (15-day retention)."""
-    await ensure_guild_settings(session, guild_id)
+    if ensure_parent:
+        await ensure_guild_settings(session, guild_id)
     cat_val = category.value if isinstance(category, LogCategory) else category
     row = ServerLogEvent(
         guild_id=guild_id,

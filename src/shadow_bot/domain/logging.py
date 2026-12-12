@@ -268,6 +268,10 @@ def abbreviate_bot_message_content(content: dict[str, Any] | None) -> dict[str, 
             result[key] = abbreviate_bot_text(value)
         elif key == "attachments" and isinstance(value, list):
             result["attachment_count"] = len(value)
+        elif key == "attachments_before" and isinstance(value, list):
+            result["attachments_before_count"] = len(value)
+        elif key == "attachments_after" and isinstance(value, list):
+            result["attachments_after_count"] = len(value)
         else:
             result[key] = value
     result["abbreviated"] = True
@@ -351,6 +355,22 @@ def render_message_content_fields(
     elif isinstance(attachments, list) and attachments:
         joined = "\n".join(str(url) for url in attachments)
         fields.append(("Attachments", truncate_text(joined, EMBED_FIELD_LIMIT)))
+    elif "attachments_before" in content or "attachments_after" in content:
+        before_atts = [str(u) for u in (content.get("attachments_before") or ())]
+        after_atts = [str(u) for u in (content.get("attachments_after") or ())]
+        removed = [u for u in before_atts if u not in after_atts]
+        added = [u for u in after_atts if u not in before_atts]
+        att_parts: list[str] = []
+        if removed:
+            att_parts.append("Removed:\n" + "\n".join(removed))
+        if added:
+            att_parts.append("Added:\n" + "\n".join(added))
+        if att_parts:
+            fields.append(("Attachments", truncate_text("\n".join(att_parts), EMBED_FIELD_LIMIT)))
+    elif "attachments_before_count" in content or "attachments_after_count" in content:
+        before_cnt = int(content.get("attachments_before_count") or 0)
+        after_cnt = int(content.get("attachments_after_count") or 0)
+        fields.append(("Attachments", f"{before_cnt} → {after_cnt}"))
 
     return fields
 

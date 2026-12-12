@@ -67,6 +67,19 @@ def _bot_channel_perm_errors(
     return missing
 
 
+def _overwrite_snapshot(
+    overwrites: dict[Any, discord.PermissionOverwrite],
+) -> dict[int, tuple[int, int]]:
+    result: dict[int, tuple[int, int]] = {}
+    for target, overwrite in overwrites.items():
+        target_id = getattr(target, "id", None)
+        if target_id is None:
+            continue
+        allow, deny = overwrite.pair()
+        result[int(target_id)] = (allow.value, deny.value)
+    return result
+
+
 def _diff_channel(
     before: discord.abc.GuildChannel, after: discord.abc.GuildChannel
 ) -> dict[str, dict[str, Any]]:
@@ -93,8 +106,25 @@ def _diff_channel(
             "before": getattr(before, "slowmode_delay", None),
             "after": getattr(after, "slowmode_delay", None),
         }
-    if len(before.overwrites) != len(after.overwrites):
-        changes["overwrites"] = {"before": len(before.overwrites), "after": len(after.overwrites)}
+    before_ov = _overwrite_snapshot(before.overwrites)
+    after_ov = _overwrite_snapshot(after.overwrites)
+    if before_ov != after_ov:
+        added = len(after_ov.keys() - before_ov.keys())
+        removed = len(before_ov.keys() - after_ov.keys())
+        updated = sum(
+            1 for tid in (before_ov.keys() & after_ov.keys()) if before_ov[tid] != after_ov[tid]
+        )
+        parts: list[str] = []
+        if added:
+            parts.append(f"+{added}")
+        if removed:
+            parts.append(f"-{removed}")
+        if updated:
+            parts.append(f"~{updated} updated")
+        changes["overwrites"] = {
+            "before": len(before_ov),
+            "after": f"{len(after_ov)} ({', '.join(parts)})",
+        }
     return changes
 
 
@@ -277,7 +307,7 @@ class LoggingCog(commands.Cog):
             return
         assert interaction.guild_id is not None
 
-        settings = await self.service.get_settings(interaction.guild_id)
+        settings = await self.service.ensure_settings(interaction.guild_id)
         cat_lines: list[str] = []
         for cat, spec in CATEGORY_REGISTRY.items():
             enabled = cat.value in settings.enabled_categories
@@ -1066,6 +1096,8 @@ class LoggingCog(commands.Cog):
         guild = self.bot.get_guild(payload.guild_id)
         if guild is None:
             return
+        if await self.service.is_configured_log_channel(guild.id, payload.channel_id):
+            return
 
         cached = payload.cached_message
         author_id: int | None = None
@@ -1082,13 +1114,6 @@ class LoggingCog(commands.Cog):
                     author_id = None
                 is_bot = bool(raw_author.get("bot"))
 
-        if (
-            self.bot.user is not None
-            and author_id == self.bot.user.id
-            and await self.service.is_configured_log_channel(guild.id, payload.channel_id)
-        ):
-            return
-
         after_text = payload.data.get("content")
         details: dict[str, Any] = {"message_id": payload.message_id, "is_bot": is_bot}
         content: dict[str, Any] | None = None
@@ -1096,13 +1121,29 @@ class LoggingCog(commands.Cog):
         if not self.bot.settings.enable_message_content_intent or cached is None:
             details["content_unavailable"] = True
         else:
-            if after_text is not None and cached.content == after_text:
-                # Ignore embed-only unfurl updates where text did not change.
+            before_attachments = [att.url for att in (getattr(cached, "attachments", None) or ())]
+            raw_after_attachments = payload.data.get("attachments")
+            after_attachments: list[str] | None = None
+            if isinstance(raw_after_attachments, list):
+                after_attachments = [
+                    str(att.get("url") or att.get("filename") or "")
+                    for att in raw_after_attachments
+                    if isinstance(att, dict)
+                ]
+            attachments_changed = (
+                after_attachments is not None and before_attachments != after_attachments
+            )
+
+            if after_text is not None and cached.content == after_text and not attachments_changed:
+                # Ignore embed-only unfurl updates where neither text nor attachments changed.
                 return
             content = {
                 "before": cached.content,
-                "after": after_text if isinstance(after_text, str) else "",
+                "after": after_text if isinstance(after_text, str) else cached.content,
             }
+            if attachments_changed:
+                content["attachments_before"] = before_attachments
+                content["attachments_after"] = after_attachments
             if is_bot:
                 content = abbreviate_bot_message_content(content)
 
@@ -1124,17 +1165,12 @@ class LoggingCog(commands.Cog):
         guild = self.bot.get_guild(payload.guild_id)
         if guild is None:
             return
+        if await self.service.is_configured_log_channel(guild.id, payload.channel_id):
+            return
 
         cached = payload.cached_message
         author_id = cached.author.id if cached is not None else None
         is_bot = cached.author.bot if cached is not None else False
-
-        if (
-            self.bot.user is not None
-            and author_id == self.bot.user.id
-            and await self.service.is_configured_log_channel(guild.id, payload.channel_id)
-        ):
-            return
 
         details: dict[str, Any] = {"message_id": payload.message_id, "is_bot": is_bot}
         content: dict[str, Any] | None = None
@@ -1166,6 +1202,8 @@ class LoggingCog(commands.Cog):
             return
         guild = self.bot.get_guild(payload.guild_id)
         if guild is None:
+            return
+        if await self.service.is_configured_log_channel(guild.id, payload.channel_id):
             return
         await self.service.record_server_event(
             guild,

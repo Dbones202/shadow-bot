@@ -546,7 +546,7 @@ async def test_logging_status_warns_when_members_intent_disabled() -> None:
             AsyncMock(return_value=(Authority.GUILD_OWNER, UNLIMITED_GRANT)),
         ),
         patch.object(
-            cog.service, "get_settings", AsyncMock(return_value=CachedLogSettings.defaults())
+            cog.service, "ensure_settings", AsyncMock(return_value=CachedLogSettings.defaults())
         ),
     ):
         await cog.status.callback(cog, interaction)
@@ -617,6 +617,10 @@ async def test_service_record_server_event_respects_enabled_ignored_and_send_err
     with (
         patch.object(service, "get_settings", AsyncMock(return_value=settings)),
         patch(
+            "shadow_bot.services.audit_log.logging_db.get_or_create_log_settings",
+            AsyncMock(),
+        ) as ensure_mock,
+        patch(
             "shadow_bot.services.audit_log.logging_db.insert_server_log_event",
             AsyncMock(),
         ) as insert_mock,
@@ -631,6 +635,7 @@ async def test_service_record_server_event_respects_enabled_ignored_and_send_err
             is False
         )
         assert insert_mock.await_count == 0
+        assert ensure_mock.await_count == 0
 
         # Enabled category persists even if channel send raises HTTPException.
         assert (
@@ -639,10 +644,22 @@ async def test_service_record_server_event_respects_enabled_ignored_and_send_err
             )
             is True
         )
+        assert ensure_mock.await_count == 1
         assert insert_mock.await_count == 1
+        assert insert_mock.await_args.kwargs.get("ensure_parent") is False
         assert bad_channel.send.await_count == 1
         allowed = bad_channel.send.await_args.kwargs["allowed_mentions"]
         assert allowed.to_dict() == discord.AllowedMentions.none().to_dict()
+
+        # Second accepted event for the same guild skips get_or_create_log_settings.
+        assert (
+            await service.record_server_event(
+                guild, LogCategory.MEMBERS, "member_join", subject_id=43
+            )
+            is True
+        )
+        assert ensure_mock.await_count == 1
+        assert insert_mock.await_count == 2
 
 
 @pytest.mark.asyncio
@@ -1014,3 +1031,133 @@ async def test_outbox_marks_each_event_immediately_after_send_and_drains_up_to_t
         total = await service.flush_outbox(batch_size=2, max_batches=10)
         assert total == 20
         assert claim_mock.await_count == 10
+
+
+def test_diff_channel_detects_overwrite_content_changes_with_same_count() -> None:
+    from shadow_bot.cogs.logging_cog import _diff_channel
+
+    role = discord.Object(id=123)
+    before = SimpleNamespace(
+        name="general",
+        topic="hi",
+        category_id=1,
+        category=SimpleNamespace(name="Text"),
+        nsfw=False,
+        slowmode_delay=0,
+        overwrites={role: discord.PermissionOverwrite(send_messages=True)},
+    )
+    after = SimpleNamespace(
+        name="general",
+        topic="hi",
+        category_id=1,
+        category=SimpleNamespace(name="Text"),
+        nsfw=False,
+        slowmode_delay=0,
+        overwrites={role: discord.PermissionOverwrite(send_messages=False)},
+    )
+    changes = _diff_channel(before, after)  # type: ignore[arg-type]
+    assert "overwrites" in changes
+    assert "updated" in str(changes["overwrites"]["after"])
+
+
+@pytest.mark.asyncio
+async def test_attachment_only_message_edit_is_logged_and_rendered() -> None:
+    bot = _make_bot(enable_message_content_intent=True)
+    guild = SimpleNamespace(id=100)
+    bot.get_guild = MagicMock(return_value=guild)
+    cog = LoggingCog(bot)  # type: ignore[arg-type]
+
+    cached = SimpleNamespace(
+        author=SimpleNamespace(id=42, bot=False),
+        content="same text",
+        attachments=[SimpleNamespace(url="https://cdn.example/old.png")],
+    )
+    payload = SimpleNamespace(
+        guild_id=100,
+        channel_id=200,
+        message_id=300,
+        cached_message=cached,
+        data={"content": "same text", "attachments": []},
+    )
+    record_mock = AsyncMock()
+    with (
+        patch.object(cog.service, "is_configured_log_channel", AsyncMock(return_value=False)),
+        patch.object(cog.service, "record_server_event", record_mock),
+    ):
+        await cog.on_raw_message_edit(payload)  # type: ignore[arg-type]
+
+    record_mock.assert_awaited_once()
+    content = record_mock.await_args.kwargs["content"]
+    assert content["attachments_before"] == ["https://cdn.example/old.png"]
+    assert content["attachments_after"] == []
+
+    fields = dict(
+        render_message_content_fields(
+            MessageContentMode.CHANNEL, "message_edit", content, {"message_id": 300}
+        )
+    )
+    assert "Attachments" in fields
+    assert "https://cdn.example/old.png" in fields["Attachments"]
+
+
+@pytest.mark.asyncio
+async def test_message_events_in_configured_log_channel_are_ignored() -> None:
+    bot = _make_bot(enable_message_content_intent=True)
+    guild = SimpleNamespace(id=100)
+    bot.get_guild = MagicMock(return_value=guild)
+    cog = LoggingCog(bot)  # type: ignore[arg-type]
+
+    record_mock = AsyncMock()
+    with (
+        patch.object(cog.service, "is_configured_log_channel", AsyncMock(return_value=True)),
+        patch.object(cog.service, "record_server_event", record_mock),
+    ):
+        await cog.on_raw_message_edit(
+            SimpleNamespace(
+                guild_id=100, channel_id=555, message_id=1, cached_message=None, data={}
+            )  # type: ignore[arg-type]
+        )
+        await cog.on_raw_message_delete(
+            SimpleNamespace(guild_id=100, channel_id=555, message_id=2, cached_message=None)  # type: ignore[arg-type]
+        )
+        await cog.on_raw_bulk_message_delete(
+            SimpleNamespace(guild_id=100, channel_id=555, message_ids={3, 4})  # type: ignore[arg-type]
+        )
+
+    assert record_mock.await_count == 0
+
+
+@pytest.mark.asyncio
+async def test_record_server_event_logs_warning_and_does_not_raise_on_db_error(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    from sqlalchemy.exc import OperationalError
+
+    bot = _make_bot()
+    service = AuditLogService(bot)  # type: ignore[arg-type]
+    guild = SimpleNamespace(id=100)
+    settings = CachedLogSettings.defaults()
+
+    with (
+        patch.object(service, "get_settings", AsyncMock(return_value=settings)),
+        patch(
+            "shadow_bot.services.audit_log.logging_db.get_or_create_log_settings",
+            AsyncMock(),
+        ),
+        patch(
+            "shadow_bot.services.audit_log.logging_db.insert_server_log_event",
+            AsyncMock(side_effect=OperationalError("INSERT", {}, Exception("db down"))),
+        ),
+        caplog.at_level("WARNING"),
+    ):
+        ok = await service.record_server_event(
+            guild, LogCategory.MEMBERS, "member_join", subject_id=42
+        )
+
+    assert ok is False
+    assert any(
+        "guild=100" in rec.message
+        and "category=members" in rec.message
+        and "event_type=member_join" in rec.message
+        for rec in caplog.records
+    )
