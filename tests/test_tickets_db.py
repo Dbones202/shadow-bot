@@ -560,3 +560,35 @@ async def test_expired_lease_with_matching_token_fails_renew_and_partial_id_remo
         )
         # Renew MUST fail when close_claimed_until <= now(), even with matching token!
         assert await tickets_db.renew_closing_ticket_claim(session, ticket.id, token) is None
+
+
+async def test_rollback_keeps_partial_upload_channel_while_ids_remain(sessions) -> None:
+    async with sessions.begin() as session:
+        ttype = await tickets_db.create_ticket_type(
+            session,
+            GUILD,
+            key="partial",
+            label="Partial",
+            manage_role_ids=[MANAGE_ROLE],
+            enabled=True,
+        )
+        ticket = await tickets_db.allocate_and_create_ticket(
+            session, guild_id=GUILD, type_id=ttype.id, channel_id=8101, opener_user_id=ALICE
+        )
+        closing = await tickets_db.transition_open_to_closing(
+            session,
+            ticket.id,
+            closed_by_user_id=MOD,
+            close_reason="done",
+            transcript_required=True,
+        )
+        assert closing is not None and closing.transcript_required is True
+        token = closing.close_claim_token
+        assert await tickets_db.append_transcript_message_id(
+            session, ticket.id, token, 9201, channel_id=77001
+        )
+        reverted = await tickets_db.revert_closing_to_open(session, ticket.id, token)
+        assert reverted is not None
+        assert reverted.transcript_message_ids == [9201]
+        assert reverted.transcript_channel_id_used == 77001
+        assert reverted.transcript_required is None

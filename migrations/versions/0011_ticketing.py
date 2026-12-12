@@ -205,6 +205,7 @@ def upgrade() -> None:
             nullable=False,
             server_default=sa.text("false"),
         ),
+        sa.Column("transcript_required", sa.Boolean(), nullable=True),
         sa.Column("close_audited_at", sa.DateTime(timezone=True), nullable=True),
         sa.Column("close_claim_token", postgresql.UUID(as_uuid=True), nullable=True),
         sa.Column("close_claimed_until", sa.DateTime(timezone=True), nullable=True),

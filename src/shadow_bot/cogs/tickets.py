@@ -1453,6 +1453,24 @@ class TicketsCog(commands.Cog):
                 except (discord.HTTPException, TimeoutError):
                     remaining_stale_ids.append(stale_id)
 
+        # Panel moved to a new channel: best-effort removal of the old panel messages
+        # (their buttons would still work, so a leftover is cosmetic, not a leak).
+        if not same_channel and old_channel_id is not None and old_message_ids:
+            old_channel = interaction.guild.get_channel(old_channel_id)
+            if isinstance(old_channel, discord.TextChannel):
+                for stale_id in old_message_ids:
+                    try:
+                        stale_msg = await old_channel.fetch_message(stale_id)
+                        await stale_msg.delete()
+                    except discord.NotFound:
+                        continue
+                    except (discord.HTTPException, TimeoutError):
+                        LOGGER.warning(
+                            "Could not delete old panel message %s in channel %s",
+                            stale_id,
+                            old_channel_id,
+                        )
+
         final_message_ids = new_message_ids + remaining_stale_ids
 
         async with self.bot.database.sessions.begin() as session:

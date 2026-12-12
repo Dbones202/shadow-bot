@@ -9,7 +9,7 @@ import logging
 import time
 import uuid
 from collections.abc import Awaitable, Callable, Collection
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
@@ -51,6 +51,13 @@ from shadow_bot.domain.tickets import (
 
 if TYPE_CHECKING:
     from shadow_bot.bot import EconomyBot
+
+HISTORY_FETCH_TIMEOUT_SECONDS = 15
+
+
+class _LeaseLostError(Exception):
+    """Raised when a close worker loses its claim mid-operation."""
+
 
 LOGGER = logging.getLogger(__name__)
 
@@ -747,6 +754,7 @@ class TicketService:
                 close_reason=clean_reason,
                 close_kind=close_kind,
                 last_activity_cutoff=last_activity_cutoff,
+                transcript_required=rules.transcripts_enabled,
             )
 
         if closing_ticket is None:
@@ -1338,6 +1346,15 @@ class TicketService:
                 ok=False, message="Another worker took over closing this ticket."
             )
 
+        # A transcript required when the close began (or a partial upload already
+        # started) stays required even if staff disabled transcripts meanwhile, so
+        # the source channel is never deleted without its transcript.
+        if not rules.transcripts_enabled and (
+            getattr(ticket, "transcript_required", None) is True
+            or getattr(ticket, "transcript_message_ids", None)
+        ):
+            rules = replace(rules, transcripts_enabled=True)
+
         close_kind = getattr(ticket, "close_kind", None) or TicketCloseKind.MANUAL.value
         auto_close = close_kind == TicketCloseKind.AUTO_INACTIVE.value
         ticket_name = format_ticket_channel_name(ticket_type.key, ticket.number)
@@ -1554,10 +1571,28 @@ class TicketService:
                     ticket.transcript_message_ids = []
                     ticket.transcript_channel_id_used = None
 
+            async def _read_history() -> list[TranscriptMessage]:
+                collected: list[TranscriptMessage] = []
+                history = channel.history(limit=None, oldest_first=True).__aiter__()
+                while True:
+                    # Bound each page fetch so a stalled request can't outlive the
+                    # lease or hold up the rest of the recovery pass.
+                    try:
+                        msg = await asyncio.wait_for(
+                            history.__anext__(), timeout=HISTORY_FETCH_TIMEOUT_SECONDS
+                        )
+                    except StopAsyncIteration:
+                        return collected
+                    collected.append(_extract_transcript_message(msg))
+                    if len(collected) % 100 == 0 and not await _renew_ok():
+                        raise _LeaseLostError
+
             try:
-                raw_messages: list[TranscriptMessage] = []
-                async for msg in channel.history(limit=None, oldest_first=True):
-                    raw_messages.append(_extract_transcript_message(msg))
+                raw_messages = await _read_history()
+            except _LeaseLostError:
+                return TicketCloseResult(
+                    ok=False, message="Another worker took over closing this ticket."
+                )
             except (discord.HTTPException, TimeoutError) as exc:
                 LOGGER.warning(
                     "Failed to read history for ticket %s: %s", ticket.id, type(exc).__name__

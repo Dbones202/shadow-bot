@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import uuid
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
@@ -488,6 +489,7 @@ def _make_ticket_obj(
         transcript_message_url=None,
         transcript_message_ids=[],
         transcript_complete=False,
+        transcript_required=None,
         close_audited_at=None,
         close_claim_token=None,
         close_claimed_until=None,
@@ -2330,6 +2332,58 @@ async def test_audit_written_once_across_crash_and_retry_with_transcripts_disabl
     flow.transcript.send.assert_not_awaited()
     assert flow.channel.delete.await_count == 2
     flow.mark_closed.assert_awaited_once()
+
+
+async def test_recovery_keeps_transcript_required_when_rule_disabled_mid_close(
+    closing_ticket_recovery,
+) -> None:
+    """A close that began with transcripts on must not delete the channel untranscribed."""
+    flow = closing_ticket_recovery
+    flow.ticket.transcript_required = True
+    flow.settings.transcripts_enabled = False  # staff turned transcripts off meanwhile
+    effects: list[str] = []
+
+    async def history(*, limit, oldest_first):
+        yield SimpleNamespace(
+            author=SimpleNamespace(display_name="Member", id=10),
+            created_at=flow.ticket.opened_at,
+            content="hello",
+        )
+
+    async def upload(*, file, **kwargs):
+        effects.append("upload")
+        return SimpleNamespace(jump_url=flow.transcript_url)
+
+    flow.channel.history = history
+    flow.transcript.send.side_effect = upload
+    flow.channel.delete.side_effect = lambda **kwargs: effects.append("delete")
+
+    stats = await flow.service.run_recovery_tick()
+
+    assert stats["resumed"] == 1
+    assert effects == ["upload", "delete"]
+
+
+async def test_close_rolls_back_when_history_page_fetch_stalls(
+    closing_ticket_recovery, monkeypatch
+) -> None:
+    flow = closing_ticket_recovery
+    monkeypatch.setattr("shadow_bot.services.tickets.HISTORY_FETCH_TIMEOUT_SECONDS", 0.05)
+    revert = AsyncMock(return_value=None)
+    monkeypatch.setattr("shadow_bot.services.tickets.tickets_db.revert_closing_to_open", revert)
+
+    async def stalled_history(*, limit, oldest_first):
+        await asyncio.sleep(5)
+        yield None  # pragma: no cover
+
+    flow.channel.history = stalled_history
+
+    stats = await flow.service.run_recovery_tick()
+
+    assert stats["resumed"] == 0
+    revert.assert_awaited_once()
+    flow.channel.delete.assert_not_awaited()
+    flow.transcript.send.assert_not_awaited()
 
 
 @pytest.mark.asyncio

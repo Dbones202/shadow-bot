@@ -940,6 +940,9 @@ class Ticket(Base):
     transcript_complete: Mapped[bool] = mapped_column(
         Boolean, default=False, server_default=text("false"), nullable=False
     )
+    # Snapshot of the transcripts rule taken when the close began, so a close that
+    # resumes after a restart honours it even if staff changed the rule meanwhile.
+    transcript_required: Mapped[bool | None] = mapped_column(Boolean)
     close_audited_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     close_claim_token: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True))
     close_claimed_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))

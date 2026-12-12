@@ -6,7 +6,7 @@ import uuid
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from sqlalchemy import BigInteger, Interval, cast, delete, func, or_, select, update
+from sqlalchemy import BigInteger, Interval, case, cast, delete, func, or_, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -578,6 +578,7 @@ async def transition_open_to_closing(
     close_kind: str = TicketCloseKind.MANUAL.value,
     lease_seconds: int = CLOSE_CLAIM_LEASE_SECONDS,
     last_activity_cutoff: datetime | None = None,
+    transcript_required: bool | None = None,
 ) -> Ticket | None:
     """Atomically transition ``open -> closing`` under a row lock and claim a fresh token.
 
@@ -601,6 +602,7 @@ async def transition_open_to_closing(
             closed_by_user_id=closed_by_user_id,
             close_reason=close_reason,
             close_kind=close_kind,
+            transcript_required=transcript_required,
             close_claim_token=token,
             close_claimed_until=func.now() + cast(timedelta(seconds=lease_seconds), Interval),
             overwrites_dirty=True,
@@ -861,7 +863,16 @@ async def revert_closing_to_open(
             close_kind=None,
             close_claim_token=None,
             close_claimed_until=None,
-            transcript_channel_id_used=None,
+            transcript_required=None,
+            # Keep the partial-upload location while partial message ids remain,
+            # so a later close cleans them up in the right channel.
+            transcript_channel_id_used=case(
+                (
+                    func.cardinality(Ticket.transcript_message_ids) > 0,
+                    Ticket.transcript_channel_id_used,
+                ),
+                else_=None,
+            ),
             overwrites_dirty=True,
             overwrites_version=Ticket.overwrites_version + 1,
         )
