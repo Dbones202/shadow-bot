@@ -198,3 +198,152 @@ async def test_purge_and_member_leave_anonymization_of_closed_tickets(sessions) 
     assert t_old.id not in remaining_ids
     assert t_open.id in remaining_ids
     assert t_recent.id in remaining_ids
+
+
+async def test_closing_claim_lease_and_transcript_url_persistence(sessions) -> None:
+    async with sessions.begin() as session:
+        ttype = await tickets_db.create_ticket_type(
+            session,
+            GUILD,
+            key="claim",
+            label="Claim",
+            manage_role_ids=[MANAGE_ROLE],
+            enabled=True,
+        )
+        ticket = await tickets_db.allocate_and_create_ticket(
+            session, guild_id=GUILD, type_id=ttype.id, channel_id=5001, opener_user_id=ALICE
+        )
+        closing = await tickets_db.transition_open_to_closing(
+            session, ticket.id, closed_by_user_id=MOD, close_reason="done", lease_seconds=120
+        )
+        assert closing is not None
+        assert closing.close_claimed_until is not None
+
+    # A second worker cannot claim while the lease is live.
+    async with sessions.begin() as session:
+        assert await tickets_db.claim_closing_ticket(session, ticket.id) is None
+
+    # Renewing with the exact lease succeeds; wrong lease fails.
+    async with sessions.begin() as session:
+        assert (
+            await tickets_db.renew_closing_ticket_claim(
+                session, ticket.id, closing.close_claimed_until - timedelta(seconds=10)
+            )
+            is None
+        )
+        renewed = await tickets_db.renew_closing_ticket_claim(
+            session, ticket.id, closing.close_claimed_until
+        )
+        assert renewed is not None
+
+    # Persisting transcript_message_url prevents revert_closing_to_open and only_if_open close.
+    url = "https://discord.com/channels/777/8001/9001"
+    async with sessions.begin() as session:
+        assert (
+            await tickets_db.set_ticket_transcript_url(
+                session, ticket.id, url, claimed_until=renewed
+            )
+            is True
+        )
+        assert await tickets_db.revert_closing_to_open(session, ticket.id) is False
+        assert (
+            await tickets_db.mark_ticket_closed(
+                session, ticket.id, close_reason="channel deleted manually", only_if_open=True
+            )
+            is None
+        )
+
+    # Releasing the claim lets another worker claim and finalize closed.
+    async with sessions.begin() as session:
+        assert await tickets_db.release_closing_ticket_claim(session, ticket.id, renewed) is True
+    async with sessions.begin() as session:
+        reclaimed = await tickets_db.claim_closing_ticket(session, ticket.id)
+        assert reclaimed is not None
+        closed = await tickets_db.mark_ticket_closed(session, ticket.id)
+        assert closed is not None
+        assert closed.status == TicketStatus.CLOSED.value
+        assert closed.transcript_message_url == url
+        assert closed.close_claimed_until is None
+
+
+async def test_conditional_inactivity_updates_respect_last_activity_cutoff(sessions) -> None:
+    t0 = datetime(2026, 12, 11, 10, 0, 0, tzinfo=UTC)
+    fresh = t0 + timedelta(hours=23)
+    cutoff_warn = t0 + timedelta(hours=18)
+    cutoff_close = t0 + timedelta(hours=12)
+
+    async with sessions.begin() as session:
+        ttype = await tickets_db.create_ticket_type(
+            session,
+            GUILD,
+            key="inact",
+            label="Inactivity",
+            manage_role_ids=[MANAGE_ROLE],
+            enabled=True,
+        )
+        ticket = await tickets_db.allocate_and_create_ticket(
+            session, guild_id=GUILD, type_id=ttype.id, channel_id=6001, opener_user_id=ALICE
+        )
+        await tickets_db.touch_ticket_activity(session, 6001, now_utc=fresh)
+        # Touching with an older timestamp must not move last_activity_at backwards.
+        await tickets_db.touch_ticket_activity(session, 6001, now_utc=t0)
+
+    async with sessions.begin() as session:
+        # Fresh activity is newer than both cutoffs -> warn and close must both be rejected.
+        assert (
+            await tickets_db.mark_inactivity_warned(
+                session, ticket.id, now_utc=fresh, last_activity_cutoff=cutoff_warn
+            )
+            is False
+        )
+        assert (
+            await tickets_db.transition_open_to_closing(
+                session,
+                ticket.id,
+                closed_by_user_id=None,
+                close_reason="auto",
+                last_activity_cutoff=cutoff_close,
+            )
+            is None
+        )
+        # With cutoff >= fresh, warn succeeds and then close succeeds.
+        assert (
+            await tickets_db.mark_inactivity_warned(
+                session, ticket.id, now_utc=fresh, last_activity_cutoff=fresh
+            )
+            is True
+        )
+        closed_transition = await tickets_db.transition_open_to_closing(
+            session,
+            ticket.id,
+            closed_by_user_id=None,
+            close_reason="auto",
+            last_activity_cutoff=fresh,
+        )
+        assert closed_transition is not None
+
+
+async def test_add_ticket_member_enforces_ten_member_cap(sessions) -> None:
+    from shadow_bot.domain.tickets import TicketMemberLimitError
+
+    async with sessions.begin() as session:
+        ttype = await tickets_db.create_ticket_type(
+            session,
+            GUILD,
+            key="cap",
+            label="Cap",
+            manage_role_ids=[MANAGE_ROLE],
+            enabled=True,
+        )
+        ticket = await tickets_db.allocate_and_create_ticket(
+            session, guild_id=GUILD, type_id=ttype.id, channel_id=7001, opener_user_id=ALICE
+        )
+        for uid in range(1001, 1011):
+            row, changed = await tickets_db.add_ticket_member(session, ticket.id, uid)
+            assert row is not None and changed is True
+        # Duplicate of an existing member is a no-op (not an error).
+        row, changed = await tickets_db.add_ticket_member(session, ticket.id, 1001)
+        assert row is not None and changed is False
+        # 11th distinct member raises TicketMemberLimitError.
+        with pytest.raises(TicketMemberLimitError):
+            await tickets_db.add_ticket_member(session, ticket.id, 1011)
