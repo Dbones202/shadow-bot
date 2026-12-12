@@ -591,4 +591,14 @@ async def test_rollback_keeps_partial_upload_channel_while_ids_remain(sessions) 
         assert reverted is not None
         assert reverted.transcript_message_ids == [9201]
         assert reverted.transcript_channel_id_used == 77001
-        assert reverted.transcript_required is None
+        # Sticky: the requirement survives rollback and a later close with the
+        # rule turned off still requires the transcript.
+        assert reverted.transcript_required is True
+        again = await tickets_db.transition_open_to_closing(
+            session,
+            ticket.id,
+            closed_by_user_id=None,
+            close_reason="inactive",
+            transcript_required=False,
+        )
+        assert again is not None and again.transcript_required is True

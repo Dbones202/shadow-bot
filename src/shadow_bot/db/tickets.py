@@ -593,6 +593,9 @@ async def transition_open_to_closing(
     if last_activity_cutoff is not None and locked.last_activity_at > last_activity_cutoff:
         return None
 
+    if locked.transcript_required is True:
+        transcript_required = True
+
     token = uuid.uuid4()
     stmt = (
         update(Ticket)
@@ -863,7 +866,8 @@ async def revert_closing_to_open(
             close_kind=None,
             close_claim_token=None,
             close_claimed_until=None,
-            transcript_required=None,
+            # transcript_required is sticky: once a close began with transcripts
+            # required, a later close of this ticket still requires one.
             # Keep the partial-upload location while partial message ids remain,
             # so a later close cleans them up in the right channel.
             transcript_channel_id_used=case(
