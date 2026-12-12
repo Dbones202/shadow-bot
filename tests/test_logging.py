@@ -420,7 +420,6 @@ async def test_logging_setup_uses_private_channel_overwrites() -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.xfail(strict=True, reason="A cache miss can repopulate settings after invalidation")
 async def test_cache_fill_cannot_restore_settings_invalidated_during_read() -> None:
     service = AuditLogService(_make_bot())  # type: ignore[arg-type]
     guild_id = 100
@@ -771,3 +770,44 @@ async def test_service_send_embed_attaches_discord_file_for_long_channel_content
     assert sent_file.filename == "message-777.txt"
     payload_text = sent_file.fp.read().decode("utf-8")
     assert long_text in payload_text
+
+
+@pytest.mark.asyncio
+async def test_logging_setters_lock_settings_row_for_update() -> None:
+    from shadow_bot.db import logging as logging_db
+
+    fake_row = SimpleNamespace(
+        enabled_categories=["members"],
+        category_channels={},
+        message_content_mode="database",
+        ignored_channel_ids=[],
+        media_log_channel_id=None,
+    )
+    getter = AsyncMock(return_value=fake_row)
+    with patch("shadow_bot.db.logging.get_or_create_log_settings", getter):
+        await logging_db.set_category_enabled(MagicMock(), 100, LogCategory.MESSAGES, enabled=True)
+        await logging_db.set_category_channel(MagicMock(), 100, LogCategory.MESSAGES, 555)
+        await logging_db.add_ignored_channel(MagicMock(), 100, 999)
+        await logging_db.remove_ignored_channel(MagicMock(), 100, 999)
+
+    assert getter.await_count == 4
+    for call in getter.await_args_list:
+        assert call.kwargs.get("lock") is True
+
+    # Also verify get_or_create_log_settings(lock=True) issues a FOR UPDATE select.
+    executed_stmts: list[object] = []
+
+    class _FakeResult:
+        def scalar_one(self) -> object:
+            return fake_row
+
+    async def _fake_execute(stmt: object) -> _FakeResult:
+        executed_stmts.append(stmt)
+        return _FakeResult()
+
+    fake_session = SimpleNamespace(execute=AsyncMock(side_effect=_fake_execute))
+    with patch("shadow_bot.db.logging.ensure_guild_settings", AsyncMock()):
+        row = await logging_db.get_or_create_log_settings(fake_session, 100, lock=True)  # type: ignore[arg-type]
+    assert row is fake_row
+    select_stmt = executed_stmts[-1]
+    assert "FOR UPDATE" in str(select_stmt)

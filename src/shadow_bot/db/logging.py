@@ -45,8 +45,14 @@ async def get_log_settings(session: AsyncSession, guild_id: int) -> GuildLogSett
     return await session.get(GuildLogSettings, guild_id)
 
 
-async def get_or_create_log_settings(session: AsyncSession, guild_id: int) -> GuildLogSettings:
-    """Fetch a guild's logging settings, creating the default row on first use."""
+async def get_or_create_log_settings(
+    session: AsyncSession, guild_id: int, *, lock: bool = False
+) -> GuildLogSettings:
+    """Fetch a guild's logging settings, creating the default row on first use.
+
+    When ``lock=True``, acquires a ``SELECT ... FOR UPDATE`` row lock so concurrent
+    read-modify-write setters serialize without losing updates.
+    """
     await ensure_guild_settings(session, guild_id)
     await session.execute(
         pg_insert(GuildLogSettings)
@@ -59,6 +65,14 @@ async def get_or_create_log_settings(session: AsyncSession, guild_id: int) -> Gu
         )
         .on_conflict_do_nothing(index_elements=["guild_id"])
     )
+    if lock:
+        stmt = (
+            select(GuildLogSettings)
+            .where(GuildLogSettings.guild_id == guild_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+        return (await session.execute(stmt)).scalar_one()
     row = await session.get(GuildLogSettings, guild_id, populate_existing=True)
     assert row is not None
     return row
@@ -83,7 +97,7 @@ async def set_category_enabled(
     enabled: bool,
 ) -> tuple[GuildLogSettings, bool]:
     """Enable or disable a logging category. Returns ``(settings, changed)``."""
-    settings = await get_or_create_log_settings(session, guild_id)
+    settings = await get_or_create_log_settings(session, guild_id, lock=True)
     current = list(settings.enabled_categories or [])
     cat_val = category.value
     if enabled:
@@ -105,7 +119,7 @@ async def set_category_channel(
     channel_id: int | None,
 ) -> tuple[GuildLogSettings, int | None]:
     """Set or clear a category's log channel. Returns ``(settings, previous_channel_id)``."""
-    settings = await get_or_create_log_settings(session, guild_id)
+    settings = await get_or_create_log_settings(session, guild_id, lock=True)
     channels = dict(settings.category_channels or {})
     previous = channels.get(category.value)
     if channel_id is None:
@@ -122,7 +136,7 @@ async def route_enabled_categories_to_channel(
     channel_id: int,
 ) -> tuple[GuildLogSettings, dict[str, int]]:
     """Route all currently enabled categories to ``channel_id`` (for `/logging setup`)."""
-    settings = await get_or_create_log_settings(session, guild_id)
+    settings = await get_or_create_log_settings(session, guild_id, lock=True)
     previous = {k: int(v) for k, v in (settings.category_channels or {}).items()}
     channels = dict(previous)
     for cat in settings.enabled_categories or []:
@@ -137,7 +151,7 @@ async def set_content_mode(
     mode: MessageContentMode,
 ) -> tuple[GuildLogSettings, str]:
     """Update the guild's message content mode (D2). Returns ``(settings, previous_mode)``."""
-    settings = await get_or_create_log_settings(session, guild_id)
+    settings = await get_or_create_log_settings(session, guild_id, lock=True)
     previous = settings.message_content_mode
     settings.message_content_mode = mode.value
     return settings, previous
@@ -149,7 +163,7 @@ async def add_ignored_channel(
     channel_id: int,
 ) -> tuple[GuildLogSettings, bool]:
     """Add ``channel_id`` to the guild's ignored channels list."""
-    settings = await get_or_create_log_settings(session, guild_id)
+    settings = await get_or_create_log_settings(session, guild_id, lock=True)
     current = list(settings.ignored_channel_ids or [])
     if channel_id in current:
         return settings, False
@@ -164,7 +178,7 @@ async def remove_ignored_channel(
     channel_id: int,
 ) -> tuple[GuildLogSettings, bool]:
     """Remove ``channel_id`` from the guild's ignored channels list."""
-    settings = await get_or_create_log_settings(session, guild_id)
+    settings = await get_or_create_log_settings(session, guild_id, lock=True)
     current = list(settings.ignored_channel_ids or [])
     if channel_id not in current:
         return settings, False
@@ -178,7 +192,7 @@ async def set_media_log_channel(
     channel_id: int | None,
 ) -> tuple[GuildLogSettings, int | None]:
     """Set or clear the per-guild media log channel (D5)."""
-    settings = await get_or_create_log_settings(session, guild_id)
+    settings = await get_or_create_log_settings(session, guild_id, lock=True)
     previous = settings.media_log_channel_id
     settings.media_log_channel_id = channel_id
     return settings, previous

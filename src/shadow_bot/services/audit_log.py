@@ -88,10 +88,12 @@ class AuditLogService:
         self.bot = bot
         self._cache_ttl = cache_ttl
         self._cache: dict[int, tuple[float, CachedLogSettings]] = {}
+        self._cache_generation: dict[int, int] = {}
         self._outbox_attempts: dict[uuid.UUID, int] = {}
 
     def invalidate(self, guild_id: int) -> None:
         """Drop a guild's cached logging settings after a `/logging` mutation."""
+        self._cache_generation[guild_id] = self._cache_generation.get(guild_id, 0) + 1
         self._cache.pop(guild_id, None)
 
     async def get_settings(self, guild_id: int) -> CachedLogSettings:
@@ -101,6 +103,7 @@ class AuditLogService:
         if cached is not None and now < cached[0]:
             return cached[1]
 
+        generation = self._cache_generation.get(guild_id, 0)
         async with self.bot.database.sessions() as session:
             row = await logging_db.get_log_settings(session, guild_id)
 
@@ -117,7 +120,8 @@ class AuditLogService:
                 ),
             )
 
-        self._cache[guild_id] = (now + self._cache_ttl, snapshot)
+        if self._cache_generation.get(guild_id, 0) == generation:
+            self._cache[guild_id] = (time.monotonic() + self._cache_ttl, snapshot)
         return snapshot
 
     async def is_configured_log_channel(self, guild_id: int, channel_id: int | None) -> bool:

@@ -354,3 +354,32 @@ async def test_unified_audit_search_merges_tables_newest_first_with_filters(sess
         )
         assert kick_total == 1
         assert kick_rows[0].subject_user_id == ALICE
+
+
+async def test_concurrent_logging_setters_do_not_lose_updates(sessions) -> None:
+    import asyncio
+
+    async def set_members_channel() -> None:
+        async with sessions.begin() as session:
+            await logging_db.set_category_channel(session, GUILD, LogCategory.MEMBERS, 111)
+
+    async def set_messages_channel() -> None:
+        async with sessions.begin() as session:
+            await logging_db.set_category_channel(session, GUILD, LogCategory.MESSAGES, 222)
+
+    async def ignore_one() -> None:
+        async with sessions.begin() as session:
+            await logging_db.add_ignored_channel(session, GUILD, 333)
+
+    async def ignore_two() -> None:
+        async with sessions.begin() as session:
+            await logging_db.add_ignored_channel(session, GUILD, 444)
+
+    await asyncio.gather(set_members_channel(), set_messages_channel(), ignore_one(), ignore_two())
+
+    async with sessions() as session:
+        settings = await logging_db.get_log_settings(session, GUILD)
+        assert settings is not None
+        assert settings.category_channels["members"] == 111
+        assert settings.category_channels["messages"] == 222
+        assert set(settings.ignored_channel_ids) == {333, 444}
