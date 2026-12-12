@@ -378,6 +378,38 @@ def format_audit_line(row: AuditRow, style: CurrencyStyle) -> str:
         reason = str(row.details.get("reason") or "")
         reason_note = f" ({reason[:120]})" if reason else ""
         body = f"**Store item refunded** · {actor} · {item_desc}{reason_note}"
+    elif row.event_type == "ticket_opened":
+        ticket_name = str(row.details.get("ticket_name") or "ticket")
+        channel_id = row.details.get("channel_id")
+        ch_note = f" (<#{channel_id}>)" if channel_id else ""
+        body = f"**Ticket opened** · {actor} · `{ticket_name}`{ch_note}"
+    elif row.event_type in {"ticket_closed", "ticket_auto_closed"}:
+        label = "Ticket auto-closed" if row.event_type == "ticket_auto_closed" else "Ticket closed"
+        ticket_name = str(row.details.get("ticket_name") or "ticket")
+        reason = str(row.details.get("reason") or "")
+        reason_note = f" · {reason[:120]}" if reason else ""
+        transcript_url = row.details.get("transcript_url")
+        if transcript_url:
+            tr_note = f" · [transcript]({transcript_url})"
+        elif row.details.get("no_transcript"):
+            tr_note = " · no transcript"
+        else:
+            tr_note = ""
+        body = f"**{label}** · {actor} · `{ticket_name}`{reason_note}{tr_note}"
+    elif row.event_type == "ticket_member_added":
+        ticket_name = str(row.details.get("ticket_name") or "ticket")
+        subject = _mention_or_departed(row.subject_user_id)
+        body = f"**Ticket member added** · {actor} added {subject} to `{ticket_name}`"
+    elif row.event_type == "ticket_member_removed":
+        ticket_name = str(row.details.get("ticket_name") or "ticket")
+        subject = _mention_or_departed(row.subject_user_id)
+        body = f"**Ticket member removed** · {actor} removed {subject} from `{ticket_name}`"
+    elif row.event_type == "ticket_config_changed":
+        setting = str(row.details.get("setting") or "config")
+        old_val = row.details.get("old")
+        new_val = row.details.get("new")
+        change = f" · `{setting}`: `{old_val}` → `{new_val}`"
+        body = f"**Ticket config changed** · {actor}{change}"
     else:
         label = row.event_type.replace("_", " ").title()
         status = "ok" if row.succeeded else "denied"

@@ -21,6 +21,7 @@ separate container over the private LAN.
 - `/history` — paginated, filterable transaction ledger for your own account (or any member for admins)
 - `/economy add`, `/economy remove`, `/economy reset`, and `/economy audit` — capability-gated currency creation/removal (with optional per-action and local-calendar-day limits), balance resets, and audit log viewer
 - `/logging status|enable|disable|channel|setup|content_mode|ignore|unignore|media_channel` and `/audit search` — unified per-guild audit and server-event logging (`bot_actions`, `members`, `moderation`, `messages`, `server`, `voice`), configurable message-content storage mode (`database` vs `channel`), ignored channels, per-guild media log channel override, background outbox delivery, and fixed 15-day / 365-day retention purges
+- `/tickets setup|type|rules|panel` and `/ticket open|close|add|remove` — multi-type private-channel support ticketing with per-type open/manage roles, server-wide defaults and per-type rule overrides, persistent panel buttons/select menu, `.txt` transcripts + summary embeds posted before channel deletion, throttled activity tracking, inactivity warnings/auto-close, and 5-minute crash recovery
 - `/permissions grant|revoke|list|check` — delegated role capability management per `ECONOMY_SPEC.md`; guild owners cannot be locked out, and Discord's Administrator permission no longer grants economy access on its own
 - `/income add|remove|list` — attach a payout and cooldown to a Discord role
 - `/collect` — members collect every income role they hold that is ready
@@ -69,6 +70,13 @@ A web dashboard is next. See `ECONOMY_SPEC.md` for the economy foundation.
 | `/economy audit [member] [event_type] [page]` | `view_audit` | Paginated server audit log (`currency_created`, `currency_removed`, `account_reset`, `permission_granted`, `permission_revoked`, `interest_paid`, `game_complete`, `game_cancelled`). |
 | `/logging status\|enable\|disable\|channel\|setup\|content_mode\|ignore\|unignore\|media_channel` | `manage_logging` | Configures per-guild audit and server-event logging categories, channel routing, `database`/`channel` message content mode, ignored channels, and per-guild media log channel override. |
 | `/audit search [category] [member] [actor] [event_type] [days]` | `view_audit` | Searches across bot-action `audit_events` and `server_log_events` newest first with pagination and filters (1–365 days, default 7). |
+| `/tickets setup` | `manage_tickets` | Creates a `Tickets` category, private `ticket-transcripts` channel, and starter `help` ticket type. |
+| `/tickets type create\|edit\|delete\|list\|roles\|category` | `manage_tickets` | Manages ticket types, open/manage roles, and parent categories (deletion refused while open tickets exist). |
+| `/tickets rules set\|show` | `manage_tickets` | Configures server-wide ticket rule defaults or per-type overrides (`inherit` clears an override). |
+| `/tickets panel <channel>` | `manage_tickets` | Posts or refreshes the persistent "Open a ticket" button/select panel in a channel. |
+| `/ticket open [type]` | Open roles for type | Opens a new private `{type}-{number}` support ticket channel. |
+| `/ticket close [reason]` | Manage roles / opener (if allowed) | Posts the `.txt` transcript + summary embed, audits the close, and deletes the ticket channel. |
+| `/ticket add\|remove <member>` | Manage roles | Grants or revokes one extra member's access to an open ticket channel. |
 | `/permissions grant <role> <capability> [per_action_limit] [daily_limit]` | `manage_permissions` | Grants or updates an economy capability for a Discord role (rejects `@everyone`; optional limits for currency creation/removal). |
 | `/permissions revoke <role> <capability>` | `manage_permissions` | Revokes an economy capability from a Discord role and audits the change. |
 | `/permissions list [role]` | `manage_permissions` | Lists delegated capabilities configured for this server (optionally filtered to one role). |

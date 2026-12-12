@@ -16,6 +16,7 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from shadow_bot.db import economy as economy_db
 from shadow_bot.db import logging as logging_db
+from shadow_bot.db import tickets as tickets_db
 from shadow_bot.domain.amounts import CurrencyStyle
 from shadow_bot.domain.history import AuditRow
 from shadow_bot.domain.logging import (
@@ -474,22 +475,29 @@ class AuditLogService:
         return total_marked
 
     async def run_retention_purge(self, *, batch_size: int = PURGE_BATCH_SIZE) -> tuple[int, int]:
-        """Purge expired server_log_events (15d) and audit_events (365d) in bounded batches."""
+        """Purge expired server_log_events (15d), audit_events (365d), and closed tickets (365d)."""
         total_server = 0
         total_audit = 0
+        total_tickets = 0
         while True:
             async with self.bot.database.sessions.begin() as session:
                 del_server, del_audit = await logging_db.purge_expired_logs(
                     session, batch_size=batch_size
                 )
+                del_tickets = await tickets_db.purge_expired_closed_tickets(
+                    session, batch_size=batch_size
+                )
             total_server += del_server
             total_audit += del_audit
-            if del_server < batch_size and del_audit < batch_size:
+            total_tickets += del_tickets
+            if del_server < batch_size and del_audit < batch_size and del_tickets < batch_size:
                 break
-        if total_server or total_audit:
+        if total_server or total_audit or total_tickets:
             LOGGER.info(
-                "Retention purge deleted %s server_log_events and %s audit_events",
+                "Retention purge deleted %s server_log_events, %s audit_events, "
+                "and %s closed tickets",
                 total_server,
                 total_audit,
+                total_tickets,
             )
         return total_server, total_audit

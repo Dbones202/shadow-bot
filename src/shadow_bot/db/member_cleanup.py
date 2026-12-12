@@ -10,6 +10,7 @@ from shadow_bot.db.models import (
     RoleCollectionCooldown,
     RoleIncomeRule,
 )
+from shadow_bot.db.tickets import anonymize_closed_tickets_for_member
 
 
 async def delete_member_economy(session: AsyncSession, guild_id: int, user_id: int) -> int:
@@ -55,6 +56,7 @@ async def delete_member_economy(session: AsyncSession, guild_id: int, user_id: i
         )
         .values(details=AuditEvent.details.op("-")("actor_user_id"))
     )
+    await anonymize_closed_tickets_for_member(session, guild_id, user_id)
     await session.execute(
         delete(EconomyAccount).where(
             EconomyAccount.guild_id == guild_id,

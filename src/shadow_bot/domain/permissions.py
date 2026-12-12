@@ -29,6 +29,7 @@ class Capability(StrEnum):
     RESET_ACCOUNTS = "reset_accounts"
     VIEW_AUDIT = "view_audit"
     MANAGE_LOGGING = "manage_logging"
+    MANAGE_TICKETS = "manage_tickets"
 
 
 CAPABILITY_LABELS: dict[Capability, str] = {
@@ -41,6 +42,7 @@ CAPABILITY_LABELS: dict[Capability, str] = {
     Capability.RESET_ACCOUNTS: "Reset accounts",
     Capability.VIEW_AUDIT: "View audit information",
     Capability.MANAGE_LOGGING: "Manage logging",
+    Capability.MANAGE_TICKETS: "Manage tickets",
 }
 
 CAPABILITY_DESCRIPTIONS: dict[Capability, str] = {
@@ -56,6 +58,9 @@ CAPABILITY_DESCRIPTIONS: dict[Capability, str] = {
     Capability.RESET_ACCOUNTS: "Reset member balances to zero via `/economy reset`.",
     Capability.VIEW_AUDIT: "View `/economy audit`, `/audit search`, and other members' `/history`.",
     Capability.MANAGE_LOGGING: "Configure server audit & event logging (`/logging`).",
+    Capability.MANAGE_TICKETS: (
+        "Configure ticket types, rules, transcripts, and panels (`/tickets`)."
+    ),
 }
 
 #: Capabilities that consume numeric currency amounts against per-action / daily limits.
