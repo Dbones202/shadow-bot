@@ -48,11 +48,11 @@ Let a server owner run private support tickets through Shadow. Each ticket is it
 
 ## 5. Data model — migration `0011_ticketing`
 
-1. **`ticket_settings`**: one row per guild (FK `guild_settings`, cascade). Holds the rule defaults above plus `panel_channel_id` and `panel_message_id`.
+1. **`ticket_settings`**: one row per guild (FK `guild_settings`, cascade). Holds the rule defaults above plus `setup_transcript_channel_id` (the private channel created by `/tickets setup`, kept in sync with `manage_tickets` role grants/revokes), `panel_channel_id`, and `panel_message_id`.
 2. **`ticket_types`**: `id` (UUID), `guild_id`, `key` (slug of 2–20 lowercase letters, digits or hyphens, unique per guild; used in the channel name), `label`, `emoji` (nullable), `description`, `parent_category_id` (the Discord category new channels go into), `open_role_ids` `ARRAY(BigInteger)` (empty means @everyone), `manage_role_ids` `ARRAY(BigInteger)` (at least one is required before the type can be enabled), `next_number` (int), `enabled`, nullable per-type rule overrides (null means inherit), and timestamps.
-3. **`tickets`**: `id` (UUID), `guild_id`, `type_id` (FK, `RESTRICT`: a type with open tickets cannot be deleted), `number`, `channel_id` (unique), `opener_user_id`, `added_user_ids` `ARRAY(BigInteger)`, `status` (`open` / `closing` / `closed`), `opened_at`, `last_activity_at`, `closed_at`, `closed_by_user_id`, `close_reason`, `transcript_message_url`. There is a unique key on (`type_id`, `number`).
+3. **`tickets`**: `id` (UUID), `guild_id`, `type_id` (FK, `RESTRICT`: a type with open tickets cannot be deleted), `number`, `channel_id` (unique), `opener_user_id`, `added_user_ids` `ARRAY(BigInteger)` (capped at 10 added members per ticket), `status` (`open` / `closing` / `closed`), `opened_at`, `last_activity_at`, `inactivity_warned_at`, `closed_at`, `closed_by_user_id`, `close_reason`, `transcript_message_url`, `close_claimed_until` (nullable exclusive expiring lease for close/recovery workers). There is a unique key on (`type_id`, `number`).
    - Numbers are allocated by `UPDATE ticket_types SET next_number = next_number + 1 … RETURNING` in the same transaction as the insert, so two simultaneous opens can't get the same number.
-   - **No message text is stored in our database.** The transcript lives only in Discord.
+   - **No message text is stored in our database.** The transcript lives only in Discord, and v0.19.0 server-event message logging (`message_edit`, `message_delete`, `message_bulk_delete`) skips all open and known ticket channels so ticket text never reaches the general log channel or database.
 4. **Retention and privacy:** closed `tickets` rows are purged after 365 days (the existing daily purge loop). When a member leaves, null their ids on **closed** tickets, as the ECONOMY_SPEC lifecycle rule does for `audit_events`. Update ECONOMY_SPEC accordingly.
 
 ## 6. Capability
@@ -62,39 +62,44 @@ Add `Capability.MANAGE_TICKETS = "manage_tickets"` (non-currency, numeric limits
 ## 7. Commands and buttons
 
 **`/tickets` (configuration; owner or `manage_tickets`)**
-- `setup`: creates a "Tickets" category, a `ticket-transcripts` channel (Q6) and a starter `help` type that has no manage roles yet. The reply tells the owner to add manage roles.
+- `setup`: creates a "Tickets" category, a private `ticket-transcripts` channel (Q6, recorded as `setup_transcript_channel_id` and kept in sync when `/permissions grant|revoke` changes `manage_tickets` roles) and a starter `help` type that has no manage roles yet. Warns if the message-content intent is disabled. The reply tells the owner to add manage roles.
 - `type create <key> <label> [emoji] [description]`, `type edit …`, `type delete <key>` (refused while the type has open tickets), `type list`.
-- `type roles <key> <open|manage> <add|remove|clear> [role]`.
+- `type roles <key> <open|manage> <add|remove|clear> [role]`: when `manage` roles change, immediately reconciles channel overwrites on every open ticket of that type (removing dropped roles, adding new ones, retrying failures on the next recovery tick) and reports updated/failed counts. Warns if a newly added manage role is non-mentionable and the bot lacks `Mention Everyone`.
 - `type category <key> <category>`.
-- `rules [type] <rule> <value>` and `rules show [type]`: server defaults when no type is given, otherwise a per-type override. Use `inherit` to clear an override.
-- `panel <channel>`: posts or refreshes the "Open a ticket" panel. It shows one button per enabled type (up to 5) or a select menu when there are more. It uses **persistent `DynamicItem`** custom ids (`ticket:open:<type_id>`), following the existing pattern in `cogs/games.py`, so the panel works after restarts.
+- `rules [type] <rule> <value>` and `rules show [type]`: server defaults when no type is given, otherwise a per-type override. Use `inherit` to clear an override. Setting `transcript_channel_id` validates that `@everyone` cannot View the channel, that it is not a ticket channel, and that the bot has View/Send/Attach/Embed there. `rules show` warns when message-content intent is disabled or when manage roles are non-mentionable without `Mention Everyone`.
+- `panel <channel>`: posts or refreshes the "Open a ticket" panel with a description budgeted to fit 4,096 characters. It shows one button per enabled type (up to 5), paginated select menus for 6–125 types (up to 5 selects × 25 options), and additional panel messages above 125 types so every enabled type stays reachable. Uses **persistent `DynamicItem`** custom ids with strict UUID regexes (`ticket:open:<uuid>`, `ticket:close:<uuid>`, `ticket:select:<guild_id>[:<page>]`); select callbacks verify `interaction.guild_id` matches the encoded guild ID.
 
 **`/ticket` (inside a ticket channel)**
 - `open [type]`: an alternative to the panel.
-- `close [reason]`: managers, or the opener when `opener_can_close`. A **Close** button on the welcome message does the same, with a confirm step.
-- `add @member` and `remove @member`: managers only (Q2).
+- `close [reason]`: managers, or the opener when `opener_can_close`. A **Close** button on the welcome message does the same (with a confirm step) and verifies it is pressed inside that ticket's own channel.
+- `add @member` and `remove @member`: managers only (Q2). Supports multiple added members, capped at **10 added members per ticket**, serialized per ticket (DB updated first, reverted if Discord fails).
 - `rename <suffix>` is not in v0.20.0.
 
 **Every check is re-done on each press.** A button press checks the presser's roles at that moment. A role removed after a ticket opened means that person loses manage rights at once. Channel permission overwrites are role-based, so Discord enforces visibility the same way.
 
 ## 8. Lifecycle
 
-1. **Open.** Check: the type is enabled, the member holds an open role, they are under `max_open_per_user`, and the bot has **Manage Channels**, **Manage Roles** and **Attach Files** in the parent category. Then:
+1. **Open.** Pre-check outside the lock, then under the row lock on `ticket_types`, revalidate the type's enabled state, roles, `max_open_per_user`, parent category existence, bot permissions (**Manage Channels**, **Manage Roles**, **Attach Files**), and Discord's 50-channel category limit (also handling error code `30013`). Then:
    - allocate a number;
-   - create `{key}-{number:04d}` with these overwrites: @everyone deny View; opener allow View/Send/Read History/Attach; each manage role allow View/Send/Read History/Attach/Manage Messages; bot allow all needed;
+   - create `{key}-{number:04d}` (wrapped in a 15 s timeout, with best-effort cleanup if a timed-out create eventually returns a channel) with these overwrites: @everyone deny View; opener allow View/Send/Read History/Attach; each manage role allow View/Send/Read History/Attach/Manage Messages; bot allow all needed;
    - insert the row, post the welcome embed with a Close button, ping the manage roles (`allowed_mentions` limited to those roles), and write the `ticket_opened` audit event;
-   - if channel creation fails, roll back the row and tell the member why.
-2. **Activity.** `on_message` in ticket channels updates `last_activity_at`, throttled to at most one write per ticket per minute, through a small in-memory set of ticket channel ids.
-3. **Close.** Set status `open → closing` atomically; a second close press is refused. Then:
-   - read the full channel history oldest first and build the .txt: a header, then `[time] name (id): content`, plus attachment names and sizes and embed titles;
-   - post the summary embed with the .txt to the transcript channel, then write the `ticket_closed` audit event with the transcript message URL;
-   - **only then** delete the channel and set status `closed`.
-   - If the transcript post fails, go back to `open`, keep the channel, and tell the closer what is wrong. Nothing is lost.
+   - if channel creation fails or times out, roll back the row and tell the member why.
+2. **Activity.** `on_message` in ticket channels updates `last_activity_at`, throttled to at most one write per ticket per minute via an in-memory channel set. Throttled timestamps are buffered (keeping the latest) and flushed before inactivity decisions; inactivity warn and auto-close updates are conditional on `last_activity_at <= cutoff`.
+3. **Close.** Set status `open → closing` atomically and acquire an expiring close lease (`close_claimed_until`); a second close press is refused. Then:
+   - validate the transcript channel again (not visible to `@everyone`, not a ticket channel, bot has View/Send/Attach/Embed);
+   - lock the channel read-only by setting `send_messages=False` on the opener and all added members before reading history (restoring their previous overwrites if the close fails);
+   - read the full channel history oldest first and render complete `.txt` part(s) without truncating (splitting under `guild.filesize_limit` minus a safety margin, noting `"message content unavailable (intent disabled)"` in the header if the message-content intent is off);
+   - re-verify the close lease, post the summary embed with up to 10 `.txt` files per message across as many messages as needed (storing the first message's URL), and immediately persist `transcript_message_url` in the DB before deleting so retries never re-upload;
+   - write the `ticket_closed` / `ticket_auto_closed` audit event, re-verify the lease, and **only then** delete the channel;
+   - only a successful delete or confirmed `404` (`discord.NotFound`) marks the ticket `closed` (clearing `close_claimed_until`). Forbidden, HTTP 5xx, and timeouts leave the ticket `closing` and retryable without losing `transcript_message_url`.
+   - If transcript validation, history read, or posting fails before a URL is persisted, restore member overwrites, revert to `open`, keep the channel, and tell the closer what is wrong. Nothing is lost.
 4. **Recovery.** A background loop (every 5 minutes):
-   - resumes tickets stuck in `closing` (left by a crash);
-   - runs the inactivity warnings and auto-closes;
-   - marks tickets `closed` with "channel deleted manually" when their channel no longer exists. `on_guild_channel_delete` does the same at once.
-5. **Audit events** (bot_actions, 365 days, visible in `/audit search`): `ticket_opened`, `ticket_closed`, `ticket_member_added`, `ticket_member_removed`, `ticket_config_changed` (with old → new values), `ticket_auto_closed`.
+   - flushes buffered activity timestamps first;
+   - resumes `closing` tickets whose `close_claimed_until` lease is null or expired (skipping live claims and skipping re-upload if `transcript_message_url` is already persisted);
+   - retries failed manage-role overwrite reconciliations on open tickets;
+   - runs conditional inactivity warnings and auto-closes;
+   - marks `open` tickets `closed` with "channel deleted manually" when their channel returns a confirmed `404`. `on_guild_channel_delete` does the same for `open` tickets only and never overwrites a ticket in `closing` state or with a `transcript_message_url`.
+5. **Audit & logging isolation** (bot_actions, 365 days, visible in `/audit search`): `ticket_opened`, `ticket_closed`, `ticket_member_added`, `ticket_member_removed`, `ticket_config_changed` (with old → new values), `ticket_auto_closed`. v0.19.0 message-event listeners (`message_edit`, `message_delete`, `message_bulk_delete`) skip all open and known ticket channels via `TicketService.is_ticket_channel`.
 
 ## 9. Code layout
 
