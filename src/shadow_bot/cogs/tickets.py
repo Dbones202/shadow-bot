@@ -1382,6 +1382,7 @@ class TicketsCog(commands.Cog):
         old_message_ids = list(getattr(settings, "panel_message_ids", None) or ())
         same_channel = old_channel_id == channel.id
 
+        persisted_ids: list[int] = list(old_message_ids) if same_channel else []
         new_message_ids: list[int] = []
         for msg_idx, chunk in enumerate(message_chunks):
             embed = _build_panel_embed(
@@ -1399,8 +1400,14 @@ class TicketsCog(commands.Cog):
                 try:
                     existing = await channel.fetch_message(old_message_ids[msg_idx])
                     posted = await existing.edit(embed=embed, view=view)
-                except discord.HTTPException:
+                except discord.NotFound:
                     posted = None
+                except (discord.HTTPException, TimeoutError) as exc:
+                    await interaction.response.send_message(
+                        f"Failed to update panel part {msg_idx + 1} ({type(exc).__name__}).",
+                        ephemeral=True,
+                    )
+                    return
 
             if posted is None:
                 try:
@@ -1409,7 +1416,7 @@ class TicketsCog(commands.Cog):
                         view=view,
                         allowed_mentions=discord.AllowedMentions.none(),
                     )
-                except discord.HTTPException as exc:
+                except (discord.HTTPException, TimeoutError) as exc:
                     prefix = (
                         f"Posted {len(new_message_ids)} part(s) of the panel, "
                         f"but failed on part {msg_idx + 1}"
@@ -1422,18 +1429,35 @@ class TicketsCog(commands.Cog):
                     )
                     return
 
+                if same_channel and msg_idx < len(persisted_ids):
+                    persisted_ids[msg_idx] = posted.id
+                else:
+                    persisted_ids.append(posted.id)
+                async with self.bot.database.sessions.begin() as session:
+                    await tickets_db.set_panel_location(
+                        session, interaction.guild.id, channel.id, list(persisted_ids)
+                    )
+
             new_message_ids.append(posted.id)
 
         # Delete any leftover continuation messages from a previous larger panel in this channel.
+        # Keep stale IDs in the stored list until they are deleted or confirmed NotFound.
+        remaining_stale_ids: list[int] = []
         if same_channel and len(old_message_ids) > len(new_message_ids):
             for stale_id in old_message_ids[len(new_message_ids) :]:
-                with contextlib.suppress(discord.HTTPException, TimeoutError):
+                try:
                     stale_msg = await channel.fetch_message(stale_id)
                     await stale_msg.delete()
+                except discord.NotFound:
+                    continue
+                except (discord.HTTPException, TimeoutError):
+                    remaining_stale_ids.append(stale_id)
+
+        final_message_ids = new_message_ids + remaining_stale_ids
 
         async with self.bot.database.sessions.begin() as session:
             await tickets_db.set_panel_location(
-                session, interaction.guild.id, channel.id, new_message_ids
+                session, interaction.guild.id, channel.id, final_message_ids
             )
             await logging_db.record_bot_audit_event(
                 session,
@@ -1446,7 +1470,7 @@ class TicketsCog(commands.Cog):
                         "channel_id": old_channel_id,
                         "message_ids": old_message_ids,
                     },
-                    "new": {"channel_id": channel.id, "message_ids": new_message_ids},
+                    "new": {"channel_id": channel.id, "message_ids": final_message_ids},
                 },
             )
 

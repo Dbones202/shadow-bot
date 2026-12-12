@@ -930,6 +930,7 @@ class Ticket(Base):
     close_reason: Mapped[str | None] = mapped_column(Text)
     close_kind: Mapped[str | None] = mapped_column(String(24))
     transcript_message_url: Mapped[str | None] = mapped_column(String(512))
+    transcript_channel_id_used: Mapped[int | None] = mapped_column(BigInteger)
     transcript_message_ids: Mapped[list[int]] = mapped_column(
         ARRAY(BigInteger),
         default=list,

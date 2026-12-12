@@ -192,6 +192,7 @@ def upgrade() -> None:
         sa.Column("close_reason", sa.Text(), nullable=True),
         sa.Column("close_kind", sa.String(24), nullable=True),
         sa.Column("transcript_message_url", sa.String(512), nullable=True),
+        sa.Column("transcript_channel_id_used", sa.BigInteger(), nullable=True),
         sa.Column(
             "transcript_message_ids",
             postgresql.ARRAY(sa.BigInteger()),

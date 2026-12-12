@@ -657,6 +657,8 @@ async def renew_closing_ticket_claim(
             Ticket.id == ticket_id,
             Ticket.status == TicketStatus.CLOSING.value,
             Ticket.close_claim_token == claim_token,
+            Ticket.close_claimed_until.is_not(None),
+            Ticket.close_claimed_until > func.now(),
         )
         .values(
             close_claimed_until=func.now() + cast(timedelta(seconds=lease_seconds), Interval),
@@ -692,8 +694,19 @@ async def append_transcript_message_id(
     ticket_id: uuid.UUID,
     claim_token: uuid.UUID,
     message_id: int,
+    *,
+    channel_id: int | None = None,
 ) -> bool:
     """Append one sent transcript batch message ID (fenced by ``claim_token``)."""
+    values: dict[str, Any] = {
+        "transcript_message_ids": func.array_append(
+            Ticket.transcript_message_ids, cast(message_id, BigInteger)
+        )
+    }
+    if channel_id is not None:
+        values["transcript_channel_id_used"] = func.coalesce(
+            Ticket.transcript_channel_id_used, cast(channel_id, BigInteger)
+        )
     res = await session.execute(
         update(Ticket)
         .where(
@@ -701,8 +714,28 @@ async def append_transcript_message_id(
             Ticket.status == TicketStatus.CLOSING.value,
             Ticket.close_claim_token == claim_token,
         )
+        .values(**values)
+    )
+    return bool(res.rowcount)
+
+
+async def remove_transcript_message_id(
+    session: AsyncSession,
+    ticket_id: uuid.UUID,
+    claim_token: uuid.UUID,
+    message_id: int,
+) -> bool:
+    """Remove one deleted/NotFound partial transcript message ID (fenced)."""
+    res = await session.execute(
+        update(Ticket)
+        .where(
+            Ticket.id == ticket_id,
+            Ticket.status == TicketStatus.CLOSING.value,
+            Ticket.close_claim_token == claim_token,
+            Ticket.transcript_complete.is_(False),
+        )
         .values(
-            transcript_message_ids=func.array_append(
+            transcript_message_ids=func.array_remove(
                 Ticket.transcript_message_ids, cast(message_id, BigInteger)
             )
         )
@@ -715,7 +748,7 @@ async def clear_transcript_message_ids(
     ticket_id: uuid.UUID,
     claim_token: uuid.UUID,
 ) -> bool:
-    """Clear leftover partial transcript message IDs before re-uploading (fenced)."""
+    """Clear leftover partial transcript message IDs and used channel before re-uploading."""
     res = await session.execute(
         update(Ticket)
         .where(
@@ -724,7 +757,7 @@ async def clear_transcript_message_ids(
             Ticket.close_claim_token == claim_token,
             Ticket.transcript_complete.is_(False),
         )
-        .values(transcript_message_ids=[])
+        .values(transcript_message_ids=[], transcript_channel_id_used=None)
     )
     return bool(res.rowcount)
 
@@ -736,6 +769,7 @@ async def mark_transcript_complete(
     transcript_message_url: str,
     *,
     last_message_id: int | None = None,
+    channel_id: int | None = None,
 ) -> bool:
     """Mark transcript upload complete and persist its URL in one fenced update."""
     values: dict[str, Any] = {
@@ -745,6 +779,10 @@ async def mark_transcript_complete(
     if last_message_id is not None:
         values["transcript_message_ids"] = func.array_append(
             Ticket.transcript_message_ids, cast(last_message_id, BigInteger)
+        )
+    if channel_id is not None:
+        values["transcript_channel_id_used"] = func.coalesce(
+            Ticket.transcript_channel_id_used, cast(channel_id, BigInteger)
         )
     res = await session.execute(
         update(Ticket)
@@ -820,6 +858,7 @@ async def revert_closing_to_open(
             close_kind=None,
             close_claim_token=None,
             close_claimed_until=None,
+            transcript_channel_id_used=None,
             overwrites_dirty=True,
             overwrites_version=Ticket.overwrites_version + 1,
         )

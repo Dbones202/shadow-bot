@@ -494,3 +494,69 @@ async def test_add_ticket_member_enforces_ten_member_cap(sessions) -> None:
         # 11th distinct member raises TicketMemberLimitError.
         with pytest.raises(TicketMemberLimitError):
             await tickets_db.add_ticket_member(session, ticket.id, 1011)
+
+
+async def test_expired_lease_with_matching_token_fails_renew_and_partial_id_removal(
+    sessions,
+) -> None:
+    """Renew requires close_claimed_until > now(), even with a matching token (P2)."""
+    async with sessions.begin() as session:
+        ttype = await tickets_db.create_ticket_type(
+            session,
+            GUILD,
+            key="lease",
+            label="Lease",
+            manage_role_ids=[MANAGE_ROLE],
+            enabled=True,
+        )
+        ticket = await tickets_db.allocate_and_create_ticket(
+            session, guild_id=GUILD, type_id=ttype.id, channel_id=8001, opener_user_id=ALICE
+        )
+        closing = await tickets_db.transition_open_to_closing(
+            session,
+            ticket.id,
+            closed_by_user_id=MOD,
+            close_reason="done",
+            lease_seconds=120,
+        )
+        assert closing is not None and closing.close_claim_token is not None
+        token = closing.close_claim_token
+
+        # Persist channel_id on first batch and append two partial message IDs.
+        assert (
+            await tickets_db.append_transcript_message_id(
+                session, ticket.id, token, 9101, channel_id=88001
+            )
+            is True
+        )
+        assert (
+            await tickets_db.append_transcript_message_id(
+                session, ticket.id, token, 9102, channel_id=99999
+            )
+            is True
+        )
+        refreshed = await tickets_db.get_ticket(session, ticket.id)
+        assert refreshed is not None
+        # First batch channel_id is preserved by coalesce.
+        assert refreshed.transcript_channel_id_used == 88001
+        assert refreshed.transcript_message_ids == [9101, 9102]
+
+        # Removing one deleted ID keeps the remaining ID intact.
+        assert (
+            await tickets_db.remove_transcript_message_id(session, ticket.id, token, 9101) is True
+        )
+        refreshed2 = await tickets_db.get_ticket(session, ticket.id)
+        assert refreshed2 is not None
+        assert refreshed2.transcript_message_ids == [9102]
+        assert refreshed2.transcript_channel_id_used == 88001
+
+        # Expire the lease while keeping the matching close_claim_token.
+        await session.execute(
+            text(
+                "UPDATE tickets SET close_claimed_until = now() - interval '5 seconds' "
+                "WHERE id = :tid"
+            ),
+            {"tid": ticket.id},
+        )
+        # Renew MUST fail when close_claimed_until <= now(), even with matching token!
+        assert await tickets_db.renew_closing_ticket_claim(session, ticket.id, token) is None
