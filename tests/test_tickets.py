@@ -863,3 +863,140 @@ def test_migration_0011_chain_and_callables() -> None:
     assert mod.down_revision == "0010_audit_logging"
     assert callable(mod.upgrade)
     assert callable(mod.downgrade)
+
+
+@pytest.fixture
+def closing_ticket_recovery(monkeypatch):
+    bot = _make_fake_bot()
+    ticket = _make_ticket_obj(status=TicketStatus.CLOSING.value)
+    ticket_type = _make_type_obj(ticket.type_id)
+    settings = _make_settings_obj()
+    channel = MagicMock(spec=discord.TextChannel, id=ticket.channel_id)
+    transcript = MagicMock(spec=discord.TextChannel, id=settings.transcript_channel_id)
+    transcript_url = "https://discord.com/channels/100/8001/9001"
+    transcript.send.return_value = SimpleNamespace(jump_url=transcript_url)
+    guild = MagicMock(spec=discord.Guild, id=ticket.guild_id)
+    guild.name = "Test guild"
+    guild.get_channel.side_effect = {channel.id: channel, transcript.id: transcript}.get
+    bot.get_guild.return_value = guild
+
+    mark_closed = AsyncMock()
+    audit = AsyncMock()
+    monkeypatch.setattr(
+        "shadow_bot.services.tickets.tickets_db.list_active_tickets_with_types",
+        AsyncMock(return_value=[(ticket, ticket_type, settings)]),
+    )
+    monkeypatch.setattr("shadow_bot.services.tickets.tickets_db.mark_ticket_closed", mark_closed)
+    monkeypatch.setattr("shadow_bot.services.tickets.logging_db.record_bot_audit_event", audit)
+    return SimpleNamespace(
+        service=TicketService(bot),
+        ticket=ticket,
+        guild=guild,
+        channel=channel,
+        transcript=transcript,
+        transcript_url=transcript_url,
+        mark_closed=mark_closed,
+        audit=audit,
+    )
+
+
+@pytest.mark.parametrize(
+    "delete_fails",
+    [
+        False,
+        pytest.param(
+            True,
+            marks=pytest.mark.xfail(
+                strict=True, raises=AssertionError, reason="A failed delete marks the ticket closed"
+            ),
+        ),
+    ],
+    ids=["complete-history-before-delete", "delete-failure-remains-retryable"],
+)
+async def test_recovery_transcript_and_close_order(closing_ticket_recovery, delete_fails):
+    flow = closing_ticket_recovery
+    effects = []
+    transcript_files = []
+
+    async def history(*, limit, oldest_first):
+        assert limit is None and oldest_first is True
+        for number in range(101):
+            yield SimpleNamespace(
+                author=SimpleNamespace(display_name="Member", id=10),
+                created_at=flow.ticket.opened_at + timedelta(seconds=number),
+                content=f"message {number:03d}",
+            )
+
+    async def upload(*, file, **kwargs):
+        effects.append("upload")
+        transcript_files.append(file.fp.read().decode("utf-8"))
+        return SimpleNamespace(jump_url=flow.transcript_url)
+
+    async def delete(**kwargs):
+        effects.append("delete")
+        if delete_fails:
+            response = MagicMock(status=403, reason="Forbidden")
+            raise discord.Forbidden(response, "Missing permissions")
+
+    flow.channel.history = history
+    flow.transcript.send.side_effect = upload
+    flow.audit.side_effect = lambda *args, **kwargs: effects.append("audit")
+    flow.channel.delete.side_effect = delete
+    flow.mark_closed.side_effect = lambda *args, **kwargs: effects.append("closed")
+
+    stats = await flow.service.run_recovery_tick()
+
+    assert effects[:3] == ["upload", "audit", "delete"]
+    assert len(transcript_files) == 1
+    message_lines = [line for line in transcript_files[0].splitlines() if "(10): message " in line]
+    assert [line.rsplit("message ", 1)[1] for line in message_lines] == [
+        f"{number:03d}" for number in range(101)
+    ]
+    if delete_fails:
+        assert stats["resumed"] == 0
+        flow.mark_closed.assert_not_awaited()
+    else:
+        assert stats["resumed"] == 1
+        assert effects == ["upload", "audit", "delete", "closed"]
+        assert flow.mark_closed.call_args.kwargs["transcript_message_url"] == flow.transcript_url
+
+
+@pytest.mark.xfail(
+    strict=True, raises=AssertionError, reason="A transient channel lookup failure marks it closed"
+)
+async def test_recovery_retries_transient_ticket_channel_lookup(closing_ticket_recovery):
+    flow = closing_ticket_recovery
+    flow.guild.get_channel.return_value = None
+    flow.guild.get_channel.side_effect = None
+    response = MagicMock(status=503, reason="Service unavailable")
+    flow.guild.fetch_channel.side_effect = discord.HTTPException(response, "Try again later")
+
+    stats = await flow.service.run_recovery_tick()
+
+    assert stats["resumed"] == 0
+    flow.mark_closed.assert_not_awaited()
+    flow.audit.assert_not_awaited()
+
+
+@pytest.mark.xfail(
+    strict=True, raises=AssertionError, reason="Two recovery workers can finish the same ticket"
+)
+async def test_recovery_workers_do_not_both_publish_transcripts(closing_ticket_recovery):
+    flow = closing_ticket_recovery
+    other_worker = TicketService(flow.service.bot)
+    history_reads = 0
+
+    async def history(**kwargs):
+        nonlocal history_reads
+        history_reads += 1
+        if history_reads == 1:
+            await other_worker.run_recovery_tick()
+        yield SimpleNamespace(content="Support message", created_at=flow.ticket.opened_at)
+
+    flow.channel.history = history
+
+    await flow.service.run_recovery_tick()
+
+    flow.transcript.send.assert_awaited_once()
+    flow.audit.assert_awaited_once()
+    flow.channel.delete.assert_awaited_once()
