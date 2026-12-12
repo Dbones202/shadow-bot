@@ -11,6 +11,7 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from shadow_bot.db import logging as logging_db
 from shadow_bot.db.logging import ensure_guild_settings
 from shadow_bot.db.models import Ticket, TicketSettings, TicketType
 from shadow_bot.domain.logging import PURGE_BATCH_SIZE
@@ -18,6 +19,7 @@ from shadow_bot.domain.tickets import (
     CLOSE_CLAIM_LEASE_SECONDS,
     MAX_ADDED_MEMBERS_PER_TICKET,
     RULE_NAMES,
+    TicketCloseKind,
     TicketMemberLimitError,
     TicketRuleLayer,
     TicketStatus,
@@ -104,11 +106,11 @@ async def set_panel_location(
     session: AsyncSession,
     guild_id: int,
     channel_id: int,
-    message_id: int,
+    message_ids: list[int],
 ) -> TicketSettings:
     settings = await get_or_create_ticket_settings(session, guild_id, lock=True)
     settings.panel_channel_id = channel_id
-    settings.panel_message_id = message_id
+    settings.panel_message_ids = list(message_ids)
     return settings
 
 
@@ -120,6 +122,43 @@ async def set_setup_transcript_channel(
     settings = await get_or_create_ticket_settings(session, guild_id, lock=True)
     settings.setup_transcript_channel_id = channel_id
     return settings
+
+
+async def mark_transcript_overwrites_dirty(session: AsyncSession, guild_id: int) -> bool:
+    """Flag a guild's setup transcript channel for overwrite reconciliation."""
+    res = await session.execute(
+        update(TicketSettings)
+        .where(TicketSettings.guild_id == guild_id)
+        .values(
+            transcript_overwrites_dirty=True,
+            transcript_overwrites_version=TicketSettings.transcript_overwrites_version + 1,
+        )
+    )
+    return bool(res.rowcount)
+
+
+async def clear_transcript_overwrites_dirty(
+    session: AsyncSession, guild_id: int, expected_version: int
+) -> bool:
+    """Clear ``transcript_overwrites_dirty`` only if no newer change bumped the version."""
+    res = await session.execute(
+        update(TicketSettings)
+        .where(
+            TicketSettings.guild_id == guild_id,
+            TicketSettings.transcript_overwrites_version == expected_version,
+        )
+        .values(transcript_overwrites_dirty=False)
+    )
+    return bool(res.rowcount)
+
+
+async def list_dirty_transcript_settings(session: AsyncSession) -> list[TicketSettings]:
+    """Return guilds whose setup transcript channel needs overwrite reconciliation."""
+    stmt = select(TicketSettings).where(
+        TicketSettings.transcript_overwrites_dirty.is_(True),
+        TicketSettings.setup_transcript_channel_id.is_not(None),
+    )
+    return list((await session.execute(stmt)).scalars().all())
 
 
 # --- Ticket types ------------------------------------------------------------
@@ -251,6 +290,9 @@ async def update_type_roles(
     if target == "manage" and not new_ids and row.enabled:
         row.enabled = False
         auto_disabled = True
+
+    if target == "manage" and old_ids != new_ids:
+        await mark_type_tickets_overwrites_dirty(session, row.id)
 
     return row, old_ids, new_ids, auto_disabled
 
@@ -428,13 +470,44 @@ async def list_all_ticket_channel_ids(session: AsyncSession) -> set[int]:
     return {int(cid) for cid in rows}
 
 
+async def mark_type_tickets_overwrites_dirty(session: AsyncSession, type_id: uuid.UUID) -> int:
+    """Mark all ``open`` and ``closing`` tickets of ``type_id`` dirty for overwrite sync."""
+    res = await session.execute(
+        update(Ticket)
+        .where(
+            Ticket.type_id == type_id,
+            Ticket.status.in_((TicketStatus.OPEN.value, TicketStatus.CLOSING.value)),
+        )
+        .values(
+            overwrites_dirty=True,
+            overwrites_version=Ticket.overwrites_version + 1,
+        )
+    )
+    return int(res.rowcount or 0)
+
+
+async def clear_ticket_overwrites_dirty(
+    session: AsyncSession, ticket_id: uuid.UUID, expected_version: int
+) -> bool:
+    """Clear ``overwrites_dirty`` only if ``overwrites_version`` still matches."""
+    res = await session.execute(
+        update(Ticket)
+        .where(
+            Ticket.id == ticket_id,
+            Ticket.overwrites_version == expected_version,
+        )
+        .values(overwrites_dirty=False)
+    )
+    return bool(res.rowcount)
+
+
 async def list_open_tickets_for_type(session: AsyncSession, type_id: uuid.UUID) -> list[Ticket]:
-    """Return all open tickets of ``type_id`` (for manage-role overwrite reconciliation)."""
+    """Return all open and closing tickets of ``type_id`` (for overwrite reconciliation)."""
     stmt = (
         select(Ticket)
         .where(
             Ticket.type_id == type_id,
-            Ticket.status == TicketStatus.OPEN.value,
+            Ticket.status.in_((TicketStatus.OPEN.value, TicketStatus.CLOSING.value)),
         )
         .order_by(Ticket.opened_at.asc())
     )
@@ -499,31 +572,39 @@ async def transition_open_to_closing(
     *,
     closed_by_user_id: int | None,
     close_reason: str | None,
+    close_kind: str = TicketCloseKind.MANUAL.value,
     lease_seconds: int = CLOSE_CLAIM_LEASE_SECONDS,
     last_activity_cutoff: datetime | None = None,
 ) -> Ticket | None:
-    """Atomically transition a ticket from ``open`` to ``closing`` and claim the close lease.
+    """Atomically transition ``open -> closing`` under a row lock and claim a fresh token.
 
-    Returns the updated ``Ticket`` for the single winning caller, or ``None`` if
-    the ticket was already ``closing``/``closed`` or had newer activity than
-    ``last_activity_cutoff``.
+    Takes the same ``SELECT ... FOR UPDATE`` lock as member add/remove so they serialize.
+    Marks ``overwrites_dirty=True`` and bumps ``overwrites_version``.
+    Returns the fresh ``Ticket`` row for the winning caller, or ``None`` if not eligible.
     """
-    conditions = [
-        Ticket.id == ticket_id,
-        Ticket.status == TicketStatus.OPEN.value,
-    ]
-    if last_activity_cutoff is not None:
-        conditions.append(Ticket.last_activity_at <= last_activity_cutoff)
+    lock_stmt = select(Ticket).where(Ticket.id == ticket_id).with_for_update()
+    locked = (await session.execute(lock_stmt)).scalar_one_or_none()
+    if locked is None or locked.status != TicketStatus.OPEN.value:
+        return None
+    if last_activity_cutoff is not None and locked.last_activity_at > last_activity_cutoff:
+        return None
+
+    token = uuid.uuid4()
     stmt = (
         update(Ticket)
-        .where(*conditions)
+        .where(Ticket.id == ticket_id, Ticket.status == TicketStatus.OPEN.value)
         .values(
             status=TicketStatus.CLOSING.value,
             closed_by_user_id=closed_by_user_id,
             close_reason=close_reason,
+            close_kind=close_kind,
+            close_claim_token=token,
             close_claimed_until=func.now() + cast(timedelta(seconds=lease_seconds), Interval),
+            overwrites_dirty=True,
+            overwrites_version=Ticket.overwrites_version + 1,
         )
         .returning(Ticket)
+        .execution_options(populate_existing=True)
     )
     return (await session.execute(stmt)).scalar_one_or_none()
 
@@ -533,12 +614,13 @@ async def claim_closing_ticket(
     ticket_id: uuid.UUID,
     *,
     lease_seconds: int = CLOSE_CLAIM_LEASE_SECONDS,
-) -> datetime | None:
-    """Atomically acquire an expiring close lease on a ``closing`` ticket.
+) -> Ticket | None:
+    """Atomically acquire a fresh fenced close claim on a ``closing`` ticket.
 
     Succeeds only if the ticket is still ``closing`` and has no live lease.
-    Returns the new ``close_claimed_until`` timestamp, or ``None`` if already claimed.
+    Returns the full fresh ``Ticket`` row, or ``None`` if already claimed.
     """
+    token = uuid.uuid4()
     stmt = (
         update(Ticket)
         .where(
@@ -550,9 +632,11 @@ async def claim_closing_ticket(
             ),
         )
         .values(
+            close_claim_token=token,
             close_claimed_until=func.now() + cast(timedelta(seconds=lease_seconds), Interval),
         )
-        .returning(Ticket.close_claimed_until)
+        .returning(Ticket)
+        .execution_options(populate_existing=True)
     )
     return (await session.execute(stmt)).scalar_one_or_none()
 
@@ -560,24 +644,25 @@ async def claim_closing_ticket(
 async def renew_closing_ticket_claim(
     session: AsyncSession,
     ticket_id: uuid.UUID,
-    claimed_until: datetime | None,
+    claim_token: uuid.UUID | None,
     *,
     lease_seconds: int = CLOSE_CLAIM_LEASE_SECONDS,
-) -> datetime | None:
-    """Re-verify and extend this worker's close lease before performing a side effect."""
-    if claimed_until is None:
+) -> Ticket | None:
+    """Verify fencing token and extend this worker's close lease before a side effect."""
+    if claim_token is None:
         return None
     stmt = (
         update(Ticket)
         .where(
             Ticket.id == ticket_id,
             Ticket.status == TicketStatus.CLOSING.value,
-            Ticket.close_claimed_until == claimed_until,
+            Ticket.close_claim_token == claim_token,
         )
         .values(
             close_claimed_until=func.now() + cast(timedelta(seconds=lease_seconds), Interval),
         )
-        .returning(Ticket.close_claimed_until)
+        .returning(Ticket)
+        .execution_options(populate_existing=True)
     )
     return (await session.execute(stmt)).scalar_one_or_none()
 
@@ -585,93 +670,214 @@ async def renew_closing_ticket_claim(
 async def release_closing_ticket_claim(
     session: AsyncSession,
     ticket_id: uuid.UUID,
-    claimed_until: datetime | None = None,
+    claim_token: uuid.UUID | None,
 ) -> bool:
     """Clear a worker's close lease so a retryable failure can be retried on the next tick."""
-    conditions = [
-        Ticket.id == ticket_id,
-        Ticket.status == TicketStatus.CLOSING.value,
-    ]
-    if claimed_until is not None:
-        conditions.append(Ticket.close_claimed_until == claimed_until)
-    res = await session.execute(update(Ticket).where(*conditions).values(close_claimed_until=None))
-    return bool(res.rowcount)
-
-
-async def set_ticket_transcript_url(
-    session: AsyncSession,
-    ticket_id: uuid.UUID,
-    transcript_message_url: str,
-    *,
-    claimed_until: datetime | None = None,
-) -> bool:
-    """Persist ``transcript_message_url`` on a ``closing`` ticket before channel deletion."""
-    conditions = [
-        Ticket.id == ticket_id,
-        Ticket.status == TicketStatus.CLOSING.value,
-    ]
-    if claimed_until is not None:
-        conditions.append(Ticket.close_claimed_until == claimed_until)
-    res = await session.execute(
-        update(Ticket).where(*conditions).values(transcript_message_url=transcript_message_url)
-    )
-    return bool(res.rowcount)
-
-
-async def revert_closing_to_open(session: AsyncSession, ticket_id: uuid.UUID) -> bool:
-    """Revert a ``closing`` ticket back to ``open`` when transcript delivery fails.
-
-    Never reverts a ticket that already has a persisted ``transcript_message_url``.
-    """
+    if claim_token is None:
+        return False
     res = await session.execute(
         update(Ticket)
         .where(
             Ticket.id == ticket_id,
             Ticket.status == TicketStatus.CLOSING.value,
-            Ticket.transcript_message_url.is_(None),
+            Ticket.close_claim_token == claim_token,
+        )
+        .values(close_claimed_until=None, close_claim_token=None)
+    )
+    return bool(res.rowcount)
+
+
+async def append_transcript_message_id(
+    session: AsyncSession,
+    ticket_id: uuid.UUID,
+    claim_token: uuid.UUID,
+    message_id: int,
+) -> bool:
+    """Append one sent transcript batch message ID (fenced by ``claim_token``)."""
+    res = await session.execute(
+        update(Ticket)
+        .where(
+            Ticket.id == ticket_id,
+            Ticket.status == TicketStatus.CLOSING.value,
+            Ticket.close_claim_token == claim_token,
+        )
+        .values(
+            transcript_message_ids=func.array_append(
+                Ticket.transcript_message_ids, cast(message_id, BigInteger)
+            )
+        )
+    )
+    return bool(res.rowcount)
+
+
+async def clear_transcript_message_ids(
+    session: AsyncSession,
+    ticket_id: uuid.UUID,
+    claim_token: uuid.UUID,
+) -> bool:
+    """Clear leftover partial transcript message IDs before re-uploading (fenced)."""
+    res = await session.execute(
+        update(Ticket)
+        .where(
+            Ticket.id == ticket_id,
+            Ticket.status == TicketStatus.CLOSING.value,
+            Ticket.close_claim_token == claim_token,
+            Ticket.transcript_complete.is_(False),
+        )
+        .values(transcript_message_ids=[])
+    )
+    return bool(res.rowcount)
+
+
+async def mark_transcript_complete(
+    session: AsyncSession,
+    ticket_id: uuid.UUID,
+    claim_token: uuid.UUID,
+    transcript_message_url: str,
+    *,
+    last_message_id: int | None = None,
+) -> bool:
+    """Mark transcript upload complete and persist its URL in one fenced update."""
+    values: dict[str, Any] = {
+        "transcript_complete": True,
+        "transcript_message_url": transcript_message_url,
+    }
+    if last_message_id is not None:
+        values["transcript_message_ids"] = func.array_append(
+            Ticket.transcript_message_ids, cast(last_message_id, BigInteger)
+        )
+    res = await session.execute(
+        update(Ticket)
+        .where(
+            Ticket.id == ticket_id,
+            Ticket.status == TicketStatus.CLOSING.value,
+            Ticket.close_claim_token == claim_token,
+        )
+        .values(**values)
+    )
+    return bool(res.rowcount)
+
+
+async def record_close_audit_once(
+    session: AsyncSession,
+    ticket_id: uuid.UUID,
+    claim_token: uuid.UUID,
+    *,
+    guild_id: int,
+    event_type: str,
+    actor_user_id: int | None,
+    subject_user_id: int | None,
+    details: dict[str, Any],
+    audited_at: datetime | None = None,
+) -> bool:
+    """Write the close audit event and set ``close_audited_at`` atomically, at most once."""
+    when = audited_at or datetime.now(UTC)
+    res = await session.execute(
+        update(Ticket)
+        .where(
+            Ticket.id == ticket_id,
+            Ticket.status == TicketStatus.CLOSING.value,
+            Ticket.close_claim_token == claim_token,
+            Ticket.close_audited_at.is_(None),
+        )
+        .values(close_audited_at=when)
+    )
+    if not res.rowcount:
+        return False
+    await logging_db.record_bot_audit_event(
+        session,
+        guild_id,
+        event_type=event_type,
+        actor_user_id=actor_user_id,
+        subject_user_id=subject_user_id,
+        details=details,
+    )
+    return True
+
+
+async def revert_closing_to_open(
+    session: AsyncSession,
+    ticket_id: uuid.UUID,
+    claim_token: uuid.UUID,
+) -> Ticket | None:
+    """Fenced rollback from ``closing`` back to ``open``, marking overwrites dirty.
+
+    Never reopens a ticket the caller does not own, or whose transcript/audit completed.
+    """
+    stmt = (
+        update(Ticket)
+        .where(
+            Ticket.id == ticket_id,
+            Ticket.status == TicketStatus.CLOSING.value,
+            Ticket.close_claim_token == claim_token,
+            Ticket.transcript_complete.is_(False),
+            Ticket.close_audited_at.is_(None),
         )
         .values(
             status=TicketStatus.OPEN.value,
             closed_by_user_id=None,
             close_reason=None,
+            close_kind=None,
+            close_claim_token=None,
             close_claimed_until=None,
+            overwrites_dirty=True,
+            overwrites_version=Ticket.overwrites_version + 1,
         )
+        .returning(Ticket)
+        .execution_options(populate_existing=True)
     )
-    return bool(res.rowcount)
+    return (await session.execute(stmt)).scalar_one_or_none()
 
 
 async def mark_ticket_closed(
     session: AsyncSession,
     ticket_id: uuid.UUID,
     *,
+    claim_token: uuid.UUID | None = None,
     closed_at: datetime | None = None,
     closed_by_user_id: int | None = None,
     close_reason: str | None = None,
+    close_kind: str | None = None,
     transcript_message_url: str | None = None,
     only_if_open: bool = False,
 ) -> Ticket | None:
-    """Mark an ``open`` or ``closing`` ticket as ``closed``."""
+    """Mark an ``open`` or ``closing`` ticket as ``closed`` (fenced when ``claim_token`` given)."""
     when = closed_at or datetime.now(UTC)
     values: dict[str, Any] = {
         "status": TicketStatus.CLOSED.value,
         "closed_at": when,
+        "close_claim_token": None,
         "close_claimed_until": None,
+        "overwrites_dirty": False,
     }
     if closed_by_user_id is not None:
         values["closed_by_user_id"] = closed_by_user_id
     if close_reason is not None:
         values["close_reason"] = close_reason
+    if close_kind is not None:
+        values["close_kind"] = close_kind
     if transcript_message_url is not None:
         values["transcript_message_url"] = transcript_message_url
 
     conditions = [Ticket.id == ticket_id]
-    if only_if_open:
+    if claim_token is not None:
+        conditions.append(Ticket.status == TicketStatus.CLOSING.value)
+        conditions.append(Ticket.close_claim_token == claim_token)
+    elif only_if_open:
         conditions.append(Ticket.status == TicketStatus.OPEN.value)
-        conditions.append(Ticket.transcript_message_url.is_(None))
+        conditions.append(Ticket.transcript_complete.is_(False))
+        values.setdefault("close_kind", TicketCloseKind.CHANNEL_MISSING.value)
+        values.setdefault("close_audited_at", when)
     else:
         conditions.append(Ticket.status.in_((TicketStatus.OPEN.value, TicketStatus.CLOSING.value)))
 
-    stmt = update(Ticket).where(*conditions).values(**values).returning(Ticket)
+    stmt = (
+        update(Ticket)
+        .where(*conditions)
+        .values(**values)
+        .returning(Ticket)
+        .execution_options(populate_existing=True)
+    )
     return (await session.execute(stmt)).scalar_one_or_none()
 
 
@@ -697,6 +903,8 @@ async def add_ticket_member(
         raise TicketMemberLimitError(f"A ticket can have at most {max_added} added members.")
     current.append(user_id)
     row.added_user_ids = current
+    row.overwrites_dirty = True
+    row.overwrites_version = int(row.overwrites_version or 0) + 1
     return row, True
 
 
@@ -715,6 +923,8 @@ async def remove_ticket_member(
     if user_id not in current:
         return row, False
     row.added_user_ids = [uid for uid in current if uid != user_id]
+    row.overwrites_dirty = True
+    row.overwrites_version = int(row.overwrites_version or 0) + 1
     return row, True
 
 

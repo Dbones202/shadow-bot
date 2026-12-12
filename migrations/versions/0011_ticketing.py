@@ -45,7 +45,24 @@ def upgrade() -> None:
         ),
         sa.Column("welcome_message", sa.String(1000), nullable=True),
         sa.Column("panel_channel_id", sa.BigInteger(), nullable=True),
-        sa.Column("panel_message_id", sa.BigInteger(), nullable=True),
+        sa.Column(
+            "panel_message_ids",
+            postgresql.ARRAY(sa.BigInteger()),
+            nullable=False,
+            server_default=sa.text("'{}'::bigint[]"),
+        ),
+        sa.Column(
+            "transcript_overwrites_dirty",
+            sa.Boolean(),
+            nullable=False,
+            server_default=sa.text("false"),
+        ),
+        sa.Column(
+            "transcript_overwrites_version",
+            sa.Integer(),
+            nullable=False,
+            server_default="0",
+        ),
         sa.Column(
             "created_at",
             sa.DateTime(timezone=True),
@@ -173,13 +190,44 @@ def upgrade() -> None:
         sa.Column("closed_at", sa.DateTime(timezone=True), nullable=True),
         sa.Column("closed_by_user_id", sa.BigInteger(), nullable=True),
         sa.Column("close_reason", sa.Text(), nullable=True),
+        sa.Column("close_kind", sa.String(24), nullable=True),
         sa.Column("transcript_message_url", sa.String(512), nullable=True),
+        sa.Column(
+            "transcript_message_ids",
+            postgresql.ARRAY(sa.BigInteger()),
+            nullable=False,
+            server_default=sa.text("'{}'::bigint[]"),
+        ),
+        sa.Column(
+            "transcript_complete",
+            sa.Boolean(),
+            nullable=False,
+            server_default=sa.text("false"),
+        ),
+        sa.Column("close_audited_at", sa.DateTime(timezone=True), nullable=True),
+        sa.Column("close_claim_token", postgresql.UUID(as_uuid=True), nullable=True),
         sa.Column("close_claimed_until", sa.DateTime(timezone=True), nullable=True),
+        sa.Column(
+            "overwrites_dirty",
+            sa.Boolean(),
+            nullable=False,
+            server_default=sa.text("false"),
+        ),
+        sa.Column(
+            "overwrites_version",
+            sa.Integer(),
+            nullable=False,
+            server_default="0",
+        ),
         sa.UniqueConstraint("type_id", "number", name="uq_tickets_type_number"),
         sa.CheckConstraint("number > 0", name="ck_tickets_number_positive"),
         sa.CheckConstraint(
             "status IN ('open', 'closing', 'closed')",
             name="ck_tickets_status_valid",
+        ),
+        sa.CheckConstraint(
+            "close_kind IS NULL OR close_kind IN ('manual', 'auto_inactive', 'channel_missing')",
+            name="ck_tickets_close_kind_valid",
         ),
     )
     op.create_index("ix_tickets_guild_id", "tickets", ["guild_id"])

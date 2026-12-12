@@ -781,7 +781,18 @@ class TicketSettings(TimestampMixin, Base):
     )
     welcome_message: Mapped[str | None] = mapped_column(String(1000))
     panel_channel_id: Mapped[int | None] = mapped_column(BigInteger)
-    panel_message_id: Mapped[int | None] = mapped_column(BigInteger)
+    panel_message_ids: Mapped[list[int]] = mapped_column(
+        ARRAY(BigInteger),
+        default=list,
+        server_default=text("'{}'::bigint[]"),
+        nullable=False,
+    )
+    transcript_overwrites_dirty: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default=text("false"), nullable=False
+    )
+    transcript_overwrites_version: Mapped[int] = mapped_column(
+        Integer, default=0, server_default="0", nullable=False
+    )
 
 
 class TicketType(TimestampMixin, Base):
@@ -862,6 +873,10 @@ class Ticket(Base):
             "status IN ('open', 'closing', 'closed')",
             name="ck_tickets_status_valid",
         ),
+        CheckConstraint(
+            "close_kind IS NULL OR close_kind IN ('manual', 'auto_inactive', 'channel_missing')",
+            name="ck_tickets_close_kind_valid",
+        ),
         Index("ix_tickets_guild_status", "guild_id", "status"),
         Index(
             "ix_tickets_closed_at",
@@ -913,5 +928,23 @@ class Ticket(Base):
     closed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     closed_by_user_id: Mapped[int | None] = mapped_column(BigInteger)
     close_reason: Mapped[str | None] = mapped_column(Text)
+    close_kind: Mapped[str | None] = mapped_column(String(24))
     transcript_message_url: Mapped[str | None] = mapped_column(String(512))
+    transcript_message_ids: Mapped[list[int]] = mapped_column(
+        ARRAY(BigInteger),
+        default=list,
+        server_default=text("'{}'::bigint[]"),
+        nullable=False,
+    )
+    transcript_complete: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default=text("false"), nullable=False
+    )
+    close_audited_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    close_claim_token: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True))
     close_claimed_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    overwrites_dirty: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default=text("false"), nullable=False
+    )
+    overwrites_version: Mapped[int] = mapped_column(
+        Integer, default=0, server_default="0", nullable=False
+    )

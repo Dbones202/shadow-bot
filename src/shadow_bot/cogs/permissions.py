@@ -21,6 +21,7 @@ from discord.ext import commands
 from shadow_bot.cogs._permissions import member_role_ids, resolve_capability
 from shadow_bot.db import economy
 from shadow_bot.db import permissions as permissions_db
+from shadow_bot.db import tickets as tickets_db
 from shadow_bot.db.models import GuildSettings
 from shadow_bot.domain.authority import Authority, authority_of
 from shadow_bot.domain.permissions import (
@@ -140,16 +141,18 @@ class PermissionsCog(commands.Cog):
                     actor_id=interaction.user.id,
                     authority=standing.value,
                 )
+                if cap is Capability.MANAGE_TICKETS:
+                    await tickets_db.mark_transcript_overwrites_dirty(session, interaction.guild_id)
         except PermissionLimitError as exc:
             await interaction.response.send_message(str(exc), ephemeral=True)
             return
 
+        sync_pending = False
         if cap is Capability.MANAGE_TICKETS and interaction.guild is not None:
             tickets_service = getattr(self.bot, "tickets", None)
             if tickets_service is not None:
-                await tickets_service.sync_setup_transcript_channel_role(
-                    interaction.guild, role, granted=True
-                )
+                synced = await tickets_service.reconcile_transcript_overwrites(interaction.guild)
+                sync_pending = not synced
 
         embed = discord.Embed(
             title="Capability granted",
@@ -160,6 +163,12 @@ class PermissionsCog(commands.Cog):
             embed.add_field(name="Per-action limit", value=format_limit(per_action), inline=True)
             embed.add_field(name="Daily limit", value=format_limit(daily), inline=True)
         embed.add_field(name="Scope", value=CAPABILITY_DESCRIPTIONS[cap], inline=False)
+        if sync_pending:
+            embed.add_field(
+                name="Channel sync",
+                value="Discord channel sync pending; will retry automatically.",
+                inline=False,
+            )
         await interaction.response.send_message(embed=embed, ephemeral=True)
         LOGGER.info(
             "permission_granted guild=%s actor=%s role=%s capability=%s per_action=%s daily=%s",
@@ -199,6 +208,8 @@ class PermissionsCog(commands.Cog):
                 actor_id=interaction.user.id,
                 authority=standing.value,
             )
+            if removed and cap is Capability.MANAGE_TICKETS:
+                await tickets_db.mark_transcript_overwrites_dirty(session, interaction.guild_id)
 
         if not removed:
             await interaction.response.send_message(
@@ -207,17 +218,17 @@ class PermissionsCog(commands.Cog):
             )
             return
 
+        sync_pending = False
         if cap is Capability.MANAGE_TICKETS and interaction.guild is not None:
             tickets_service = getattr(self.bot, "tickets", None)
             if tickets_service is not None:
-                await tickets_service.sync_setup_transcript_channel_role(
-                    interaction.guild, role, granted=False
-                )
+                synced = await tickets_service.reconcile_transcript_overwrites(interaction.guild)
+                sync_pending = not synced
 
-        await interaction.response.send_message(
-            f"Revoked **{CAPABILITY_LABELS[cap]}** from {role.mention}.",
-            ephemeral=True,
-        )
+        reply = f"Revoked **{CAPABILITY_LABELS[cap]}** from {role.mention}."
+        if sync_pending:
+            reply += "\nDiscord channel sync pending; will retry automatically."
+        await interaction.response.send_message(reply, ephemeral=True)
         LOGGER.info(
             "permission_revoked guild=%s actor=%s role=%s capability=%s",
             interaction.guild_id,

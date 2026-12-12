@@ -16,19 +16,20 @@ from typing import TYPE_CHECKING, Any
 import discord
 
 from shadow_bot.db import logging as logging_db
+from shadow_bot.db import permissions as permissions_db
 from shadow_bot.db import tickets as tickets_db
 from shadow_bot.db.models import Ticket, TicketType
+from shadow_bot.domain.permissions import Capability
 from shadow_bot.domain.tickets import (
     ACTIVITY_THROTTLE_SECONDS,
     CATEGORY_MAX_CHANNELS,
     CHANNEL_CREATE_TIMEOUT_SECONDS,
     CLOSE_REASON_MAX_LENGTH,
     INACTIVITY_WARN_FRACTION,
-    MANAGER_ALLOW_PERMS,
-    OPENER_ALLOW_PERMS,
     TRANSCRIPT_MAX_FILES_PER_MESSAGE,
     InactivityAction,
     ResolvedTicketRules,
+    TicketCloseKind,
     TicketMemberLimitError,
     TicketOverwritePlan,
     TicketStatus,
@@ -36,6 +37,7 @@ from shadow_bot.domain.tickets import (
     TranscriptMessage,
     TranscriptSummarySpec,
     build_ticket_overwrite_plan,
+    build_transcript_overwrite_plan,
     build_transcript_summary_spec,
     can_close_ticket,
     can_manage_ticket,
@@ -280,16 +282,6 @@ class TicketService:
         self._known_ticket_channel_ids: set[int] = set()
         self._last_activity_write: dict[int, float] = {}
         self._pending_activity: dict[int, datetime] = {}
-        self._member_locks: dict[uuid.UUID, asyncio.Lock] = {}
-        # Maps ticket_id -> (removed_role_ids, added_role_ids) for failed manage-role reconciles.
-        self._pending_role_reconciles: dict[uuid.UUID, tuple[set[int], set[int]]] = {}
-
-    def _get_member_lock(self, ticket_id: uuid.UUID) -> asyncio.Lock:
-        lock = self._member_locks.get(ticket_id)
-        if lock is None:
-            lock = asyncio.Lock()
-            self._member_locks[ticket_id] = lock
-        return lock
 
     def is_open_ticket_channel(self, channel_id: int) -> bool:
         return channel_id in self._open_channel_ids
@@ -715,28 +707,27 @@ class TicketService:
                     ok=False, message="A close reason is required for this ticket type."
                 )
 
+        close_kind = (
+            TicketCloseKind.AUTO_INACTIVE.value if auto_close else TicketCloseKind.MANUAL.value
+        )
         async with self.bot.database.sessions.begin() as session:
             closing_ticket = await tickets_db.transition_open_to_closing(
                 session,
                 ticket_id,
                 closed_by_user_id=actor_user_id,
                 close_reason=clean_reason,
+                close_kind=close_kind,
                 last_activity_cutoff=last_activity_cutoff,
             )
 
         if closing_ticket is None:
             return TicketCloseResult(ok=False, message="This ticket is already being closed.")
 
-        claimed_until = getattr(closing_ticket, "close_claimed_until", None)
-        if not isinstance(claimed_until, datetime):
-            claimed_until = None
         return await self._finish_closing_ticket(
             guild,
             closing_ticket,
             ticket_type,
             rules,
-            auto_close=auto_close,
-            claimed_until=claimed_until,
         )
 
     async def _resolve_text_channel(
@@ -758,90 +749,354 @@ class TicketService:
         except (discord.HTTPException, TimeoutError):
             return None, False
 
-    async def _lock_ticket_channel_readonly(
+    @staticmethod
+    def _overwrite_target_kind(guild: discord.Guild, target: Any) -> str:
+        if isinstance(target, discord.Role):
+            return "role"
+        if isinstance(target, (discord.Member, discord.User)):
+            return "member"
+        if isinstance(target, discord.Object):
+            return "role" if target.type is discord.Role else "member"
+        default_role = getattr(guild, "default_role", None)
+        if default_role is not None and target == default_role:
+            return "role"
+        tid = getattr(target, "id", None)
+        if tid is not None:
+            if guild.get_role(tid) is not None:
+                return "role"
+            if guild.get_member(tid) is not None:
+                return "member"
+        if hasattr(target, "roles") or hasattr(target, "bot"):
+            return "member"
+        return "role"
+
+    @staticmethod
+    async def _resolve_member_in_guild(
+        guild: discord.Guild, user_id: int
+    ) -> tuple[discord.Member | None, bool]:
+        """Resolve ``user_id`` via ``get_member`` then ``fetch_member``.
+
+        Returns ``(member, ok)``. If the member left the guild (``NotFound`` or
+        ``fetch_member`` unavailable), returns ``(None, True)`` so callers skip
+        them without passing ``discord.Object`` to ``set_permissions``.
+        Transient HTTP errors return ``(None, False)``.
+        """
+        member = guild.get_member(user_id)
+        if member is not None:
+            return member, True
+        fetch_member = getattr(guild, "fetch_member", None)
+        if not callable(fetch_member):
+            return None, True
+        try:
+            fetched = await fetch_member(user_id)
+            return fetched, True
+        except discord.NotFound:
+            return None, True
+        except (discord.HTTPException, TimeoutError) as exc:
+            LOGGER.warning(
+                "Could not fetch member %s in guild %s: %s",
+                user_id,
+                guild.id,
+                type(exc).__name__,
+            )
+            return None, False
+
+    async def _apply_overwrite_plan_to_channel(
         self,
         guild: discord.Guild,
         channel: Any,
-        ticket: Ticket,
-    ) -> list[tuple[discord.Member | discord.Object, discord.PermissionOverwrite | None]]:
-        """Set opener and added members to ``send_messages=False`` before collecting history."""
+        plan: TicketOverwritePlan,
+        *,
+        reason: str,
+    ) -> bool:
+        """Apply the full diff of ``plan`` to ``channel`` via ``set_permissions``.
+
+        Adds missing overwrites, updates changed ones, and removes undesired
+        role/member overwrites while keeping ``@everyone`` deny and the bot's
+        overwrite. Never passes ``discord.Object`` to ``set_permissions``.
+        """
         set_perms = getattr(channel, "set_permissions", None)
         if not callable(set_perms):
-            return []
+            return False
 
-        member_ids: list[int] = []
-        if ticket.opener_user_id is not None:
-            member_ids.append(ticket.opener_user_id)
-        for uid in getattr(ticket, "added_user_ids", None) or ():
-            if uid not in member_ids:
-                member_ids.append(uid)
+        bot_user_id = (
+            guild.me.id if guild.me is not None else (self.bot.user.id if self.bot.user else 0)
+        )
+        all_ok = True
+        desired: dict[tuple[str, int], tuple[Any, discord.PermissionOverwrite]] = {}
 
-        overwrites_map = getattr(channel, "overwrites", None)
-        overwrites_for = getattr(channel, "overwrites_for", None)
-        saved: list[tuple[discord.Member | discord.Object, discord.PermissionOverwrite | None]] = []
+        for entry in plan.entries:
+            kwargs: dict[str, bool] = {}
+            for perm in entry.allow:
+                kwargs[perm] = True
+            for perm in entry.deny:
+                kwargs[perm] = False
+            overwrite = discord.PermissionOverwrite(**kwargs)
 
-        for uid in member_ids:
-            target: discord.Member | discord.Object | None = guild.get_member(uid)
-            if target is None:
-                target = discord.Object(id=uid, type=discord.Member)
+            target: Any = None
+            kind = "role"
+            if entry.target_kind == "everyone":
+                target = guild.default_role
+                kind = "role"
+            elif entry.target_kind == "bot":
+                target = guild.me
+                kind = "member"
+            elif entry.target_kind == "role":
+                target = guild.get_role(entry.target_id)
+                kind = "role"
+            else:  # member
+                target, resolved_ok = await self._resolve_member_in_guild(guild, entry.target_id)
+                kind = "member"
+                if not resolved_ok:
+                    all_ok = False
+                    continue
 
-            prev: discord.PermissionOverwrite | None = None
-            if isinstance(overwrites_map, dict) and target in overwrites_map:
-                existing = overwrites_map[target]
-                if isinstance(existing, discord.PermissionOverwrite):
-                    prev = discord.PermissionOverwrite.from_pair(*existing.pair())
-            elif callable(overwrites_for):
-                candidate = overwrites_for(target)
-                if isinstance(candidate, discord.PermissionOverwrite) and not candidate.is_empty():
-                    prev = discord.PermissionOverwrite.from_pair(*candidate.pair())
+            if target is None or isinstance(target, discord.Object):
+                continue
+            desired[(kind, target.id)] = (target, overwrite)
 
-            if prev is not None:
-                readonly = discord.PermissionOverwrite.from_pair(*prev.pair())
-                readonly.send_messages = False
-            else:
-                readonly = discord.PermissionOverwrite(
-                    view_channel=True,
-                    send_messages=False,
-                    read_message_history=True,
-                    attach_files=True,
-                )
+        current_map: dict[tuple[str, int], tuple[Any, discord.PermissionOverwrite]] = {}
+        raw_overwrites = getattr(channel, "overwrites", None)
+        if isinstance(raw_overwrites, dict):
+            for existing_target, existing_ow in raw_overwrites.items():
+                tid = getattr(existing_target, "id", None)
+                if tid is None:
+                    continue
+                kind = self._overwrite_target_kind(guild, existing_target)
+                current_map[(kind, tid)] = (existing_target, existing_ow)
 
+        # Add missing or update changed overwrites.
+        for key, (target, desired_ow) in desired.items():
+            existing = current_map.get(key)
+            if (
+                existing is not None
+                and isinstance(existing[1], discord.PermissionOverwrite)
+                and existing[1].pair() == desired_ow.pair()
+            ):
+                continue
             try:
-                await set_perms(
-                    target,
-                    overwrite=readonly,
-                    reason="Ticket closing: locking channel read-only for transcript",
-                )
-                saved.append((target, prev))
+                await set_perms(target, overwrite=desired_ow, reason=reason)
             except (discord.HTTPException, TimeoutError) as exc:
                 LOGGER.warning(
-                    "Could not set read-only overwrite for user %s in ticket %s: %s",
-                    uid,
-                    ticket.id,
+                    "Failed to set overwrite for %s %s on channel %s: %s",
+                    key[0],
+                    key[1],
+                    getattr(channel, "id", "?"),
                     type(exc).__name__,
                 )
-        return saved
+                all_ok = False
 
-    async def _restore_ticket_channel_overwrites(
-        self,
-        channel: Any,
-        saved: list[tuple[discord.Member | discord.Object, discord.PermissionOverwrite | None]],
-    ) -> None:
-        """Best-effort restore member overwrites when a ticket close fails and reopens."""
-        set_perms = getattr(channel, "set_permissions", None)
-        if not callable(set_perms):
-            return
-        for target, prev in saved:
-            with contextlib.suppress(discord.HTTPException, TimeoutError):
-                await set_perms(
-                    target,
-                    overwrite=prev,
-                    reason="Ticket close failed: restoring write permissions",
+        # Remove undesired role/member overwrites (never removing @everyone or bot).
+        for (kind, tid), (existing_target, _existing_ow) in current_map.items():
+            if (kind, tid) in desired:
+                continue
+            if kind == "role" and tid == guild.id:
+                continue
+            if kind == "member" and tid == bot_user_id:
+                continue
+
+            remove_target = existing_target
+            if isinstance(remove_target, discord.Object):
+                if kind == "role":
+                    remove_target = guild.get_role(tid)
+                else:
+                    remove_target, resolved_ok = await self._resolve_member_in_guild(guild, tid)
+                    if not resolved_ok:
+                        all_ok = False
+                        continue
+            if remove_target is None or isinstance(remove_target, discord.Object):
+                continue
+
+            try:
+                await set_perms(remove_target, overwrite=None, reason=reason)
+            except discord.NotFound:
+                continue
+            except (discord.HTTPException, TimeoutError) as exc:
+                LOGGER.warning(
+                    "Failed to remove overwrite for %s %s on channel %s: %s",
+                    kind,
+                    tid,
+                    getattr(channel, "id", "?"),
+                    type(exc).__name__,
                 )
+                all_ok = False
+
+        return all_ok
+
+    async def reconcile_ticket_overwrites(
+        self,
+        ticket_id: uuid.UUID,
+        *,
+        guild: discord.Guild | None = None,
+    ) -> bool:
+        """Desired-state overwrite reconciler for one ticket channel (Design B).
+
+        Loads fresh DB state (ticket, type manage roles, added members, status),
+        computes the desired plan with ``build_ticket_overwrite_plan``, applies
+        the full diff to Discord, and conditionally clears ``overwrites_dirty``
+        only when every edit succeeded and ``overwrites_version`` still matches.
+        """
+        async with self.bot.database.sessions() as session:
+            ticket = await tickets_db.get_ticket(session, ticket_id)
+            if ticket is None or ticket.status == TicketStatus.CLOSED.value:
+                return True
+            ticket_type = await tickets_db.get_ticket_type(session, ticket.type_id)
+            if ticket_type is None:
+                return False
+            expected_version = int(getattr(ticket, "overwrites_version", 0) or 0)
+            status = ticket.status
+            opener_user_id = ticket.opener_user_id
+            added_user_ids = list(getattr(ticket, "added_user_ids", None) or ())
+            manage_role_ids = list(getattr(ticket_type, "manage_role_ids", None) or ())
+            guild_id = ticket.guild_id
+            channel_id = ticket.channel_id
+
+        target_guild = guild or self.bot.get_guild(guild_id)
+        if target_guild is None:
+            return False
+
+        channel, definitely_deleted = await self._resolve_text_channel(target_guild, channel_id)
+        if definitely_deleted:
+            return False
+        if channel is None:
+            return False
+
+        bot_user_id = (
+            target_guild.me.id
+            if target_guild.me is not None
+            else (self.bot.user.id if self.bot.user else 0)
+        )
+        plan = build_ticket_overwrite_plan(
+            guild_id=target_guild.id,
+            bot_user_id=bot_user_id,
+            opener_user_id=opener_user_id,
+            manage_role_ids=manage_role_ids,
+            added_user_ids=added_user_ids,
+            read_only=(status == TicketStatus.CLOSING.value),
+        )
+        reason = (
+            "Ticket closing: syncing read-only channel overwrites"
+            if status == TicketStatus.CLOSING.value
+            else "Reconciling ticket channel overwrites from database"
+        )
+        all_ok = await self._apply_overwrite_plan_to_channel(
+            target_guild, channel, plan, reason=reason
+        )
+        if all_ok:
+            async with self.bot.database.sessions.begin() as session:
+                await tickets_db.clear_ticket_overwrites_dirty(session, ticket_id, expected_version)
+        return all_ok
+
+    async def reconcile_type_tickets(
+        self,
+        guild: discord.Guild,
+        type_id: uuid.UUID,
+    ) -> tuple[int, int]:
+        """Reconcile Discord overwrites on all open/closing tickets of ``type_id``."""
+        async with self.bot.database.sessions() as session:
+            active_tickets = await tickets_db.list_open_tickets_for_type(session, type_id)
+
+        updated = 0
+        failed = 0
+        for ticket in active_tickets:
+            if await self.reconcile_ticket_overwrites(ticket.id, guild=guild):
+                updated += 1
+            else:
+                failed += 1
+        return updated, failed
+
+    async def reconcile_transcript_overwrites(self, guild: discord.Guild) -> bool:
+        """Desired-state overwrite reconciler for the setup transcript channel (Design B)."""
+        async with self.bot.database.sessions() as session:
+            settings = await tickets_db.get_ticket_settings(session, guild.id)
+            if settings is None:
+                return True
+            expected_version = int(getattr(settings, "transcript_overwrites_version", 0) or 0)
+            setup_channel_id = getattr(settings, "setup_transcript_channel_id", None)
+            if setup_channel_id is None:
+                if getattr(settings, "transcript_overwrites_dirty", False):
+                    await tickets_db.clear_transcript_overwrites_dirty(
+                        session, guild.id, expected_version
+                    )
+                    await session.commit()
+                return True
+            grants = await permissions_db.list_grants(
+                session, guild.id, capability=Capability.MANAGE_TICKETS
+            )
+            manage_tickets_role_ids = [g.role_id for g in grants]
+
+        channel, definitely_deleted = await self._resolve_text_channel(guild, setup_channel_id)
+        if definitely_deleted:
+            async with self.bot.database.sessions.begin() as session:
+                await tickets_db.clear_transcript_overwrites_dirty(
+                    session, guild.id, expected_version
+                )
+            return True
+        if channel is None:
+            return False
+
+        bot_user_id = (
+            guild.me.id if guild.me is not None else (self.bot.user.id if self.bot.user else 0)
+        )
+        plan = build_transcript_overwrite_plan(
+            guild_id=guild.id,
+            bot_user_id=bot_user_id,
+            guild_owner_id=guild.owner_id,
+            manage_tickets_role_ids=manage_tickets_role_ids,
+        )
+        all_ok = await self._apply_overwrite_plan_to_channel(
+            guild,
+            channel,
+            plan,
+            reason="Reconciling setup transcript channel overwrites from database",
+        )
+        if all_ok:
+            async with self.bot.database.sessions.begin() as session:
+                await tickets_db.clear_transcript_overwrites_dirty(
+                    session, guild.id, expected_version
+                )
+        return all_ok
 
     def _is_message_content_unavailable(self) -> bool:
         settings_obj = getattr(self.bot, "settings", None)
         return getattr(settings_obj, "enable_message_content_intent", True) is False
+
+    @staticmethod
+    def _build_transcript_batch_kwargs(
+        *,
+        ticket_name: str,
+        batch_start: int,
+        batch_parts: list[str],
+        total_parts: int,
+        summary_embed: discord.Embed,
+    ) -> dict[str, Any]:
+        files: list[discord.File] = []
+        for offset, text in enumerate(batch_parts):
+            part_num = batch_start + offset + 1
+            filename = (
+                f"{ticket_name}-transcript.txt"
+                if total_parts == 1
+                else f"{ticket_name}-transcript-part{part_num}.txt"
+            )
+            files.append(discord.File(io.BytesIO(text.encode("utf-8")), filename=filename))
+
+        send_kwargs: dict[str, Any] = {
+            "allowed_mentions": discord.AllowedMentions.none(),
+        }
+        if batch_start == 0:
+            send_kwargs["embed"] = summary_embed
+        else:
+            batch_end = batch_start + len(batch_parts)
+            send_kwargs["content"] = (
+                f"Transcript continuation for **#{ticket_name}** "
+                f"(parts {batch_start + 1}–{batch_end} of {total_parts})."
+            )
+
+        if len(files) == 1:
+            send_kwargs["file"] = files[0]
+        else:
+            send_kwargs["files"] = files
+        return send_kwargs
 
     async def _send_transcript_parts(
         self,
@@ -851,58 +1106,47 @@ class TicketService:
         parts: list[str],
         summary_embed: discord.Embed,
     ) -> str | None:
-        """Send 1+ transcript ``.txt`` parts across as many messages as needed (<=10 files each).
-
-        Returns the first message's ``jump_url``.
-        """
+        """Send 1+ transcript ``.txt`` parts to a destination (used for opener DMs)."""
         total_parts = len(parts)
         first_url: str | None = None
 
         for batch_start in range(0, total_parts, TRANSCRIPT_MAX_FILES_PER_MESSAGE):
             batch_parts = parts[batch_start : batch_start + TRANSCRIPT_MAX_FILES_PER_MESSAGE]
-            files: list[discord.File] = []
-            for offset, text in enumerate(batch_parts):
-                part_num = batch_start + offset + 1
-                filename = (
-                    f"{ticket_name}-transcript.txt"
-                    if total_parts == 1
-                    else f"{ticket_name}-transcript-part{part_num}.txt"
-                )
-                files.append(discord.File(io.BytesIO(text.encode("utf-8")), filename=filename))
-
-            send_kwargs: dict[str, Any] = {
-                "allowed_mentions": discord.AllowedMentions.none(),
-            }
-            if batch_start == 0:
-                send_kwargs["embed"] = summary_embed
-            else:
-                batch_end = batch_start + len(batch_parts)
-                send_kwargs["content"] = (
-                    f"Transcript continuation for **#{ticket_name}** "
-                    f"(parts {batch_start + 1}–{batch_end} of {total_parts})."
-                )
-
-            if len(files) == 1:
-                send_kwargs["file"] = files[0]
-            else:
-                send_kwargs["files"] = files
-
+            send_kwargs = self._build_transcript_batch_kwargs(
+                ticket_name=ticket_name,
+                batch_start=batch_start,
+                batch_parts=batch_parts,
+                total_parts=total_parts,
+                summary_embed=summary_embed,
+            )
             posted = await destination.send(**send_kwargs)
             if batch_start == 0:
                 first_url = getattr(posted, "jump_url", None)
 
         return first_url
 
-    async def _release_claim_safely(
-        self, ticket_id: uuid.UUID, claimed_until: datetime | None
+    async def _delete_partial_transcript_messages(
+        self, transcript_channel: Any, message_ids: Collection[int]
     ) -> None:
-        if claimed_until is None:
+        """Best-effort delete leftover partial transcript messages before re-uploading."""
+        get_partial = getattr(transcript_channel, "get_partial_message", None)
+        fetch_msg = getattr(transcript_channel, "fetch_message", None)
+        for mid in message_ids:
+            with contextlib.suppress(discord.HTTPException, TimeoutError):
+                if callable(get_partial):
+                    await get_partial(mid).delete()
+                elif callable(fetch_msg):
+                    msg = await fetch_msg(mid)
+                    await msg.delete()
+
+    async def _release_claim_safely(
+        self, ticket_id: uuid.UUID, claim_token: uuid.UUID | None
+    ) -> None:
+        if claim_token is None:
             return
         with contextlib.suppress(Exception):
             async with self.bot.database.sessions.begin() as session:
-                await tickets_db.release_closing_ticket_claim(
-                    session, ticket_id, claimed_until=claimed_until
-                )
+                await tickets_db.release_closing_ticket_claim(session, ticket_id, claim_token)
 
     async def _finish_closing_ticket(
         self,
@@ -910,45 +1154,86 @@ class TicketService:
         ticket: Ticket,
         ticket_type: TicketType,
         rules: ResolvedTicketRules,
-        *,
-        auto_close: bool,
-        claimed_until: datetime | None = None,
     ) -> TicketCloseResult:
-        """Complete a ``closing`` ticket: lock, transcript, persist URL, audit, delete, close."""
+        """Durable, fenced close state machine (Design A).
+
+        Order: claim -> read-only overwrites (Design B) -> transcript (resume rules)
+        -> idempotent audit -> delete channel -> fenced finalize to ``closed``.
+        """
+        claim_token = getattr(ticket, "close_claim_token", None)
+        if not isinstance(claim_token, uuid.UUID):
+            return TicketCloseResult(
+                ok=False, message="Another worker took over closing this ticket."
+            )
+
+        close_kind = getattr(ticket, "close_kind", None) or TicketCloseKind.MANUAL.value
+        auto_close = close_kind == TicketCloseKind.AUTO_INACTIVE.value
         ticket_name = format_ticket_channel_name(ticket_type.key, ticket.number)
-        channel, definitely_deleted = await self._resolve_text_channel(guild, ticket.channel_id)
         closed_at = datetime.now(UTC)
 
+        async def _renew() -> Ticket | None:
+            async with self.bot.database.sessions.begin() as session:
+                return await tickets_db.renew_closing_ticket_claim(session, ticket.id, claim_token)
+
+        async def _rollback(message: str) -> TicketCloseResult:
+            if await _renew() is None:
+                return TicketCloseResult(
+                    ok=False, message="Another worker took over closing this ticket."
+                )
+            async with self.bot.database.sessions.begin() as session:
+                reverted = await tickets_db.revert_closing_to_open(session, ticket.id, claim_token)
+            if reverted is not None:
+                await self.reconcile_ticket_overwrites(ticket.id, guild=guild)
+            return TicketCloseResult(ok=False, message=message)
+
+        channel, definitely_deleted = await self._resolve_text_channel(guild, ticket.channel_id)
+
         if definitely_deleted:
+            if await _renew() is None:
+                return TicketCloseResult(
+                    ok=False, message="Another worker took over closing this ticket."
+                )
             reason = ticket.close_reason or "channel deleted manually"
             existing_url = getattr(ticket, "transcript_message_url", None)
+            transcript_complete = bool(getattr(ticket, "transcript_complete", False))
+            audit_details: dict[str, Any] = {
+                "ticket_id": str(ticket.id),
+                "ticket_name": ticket_name,
+                "type_key": ticket_type.key,
+                "reason": reason,
+            }
+            if existing_url:
+                audit_details["transcript_url"] = existing_url
+            elif not transcript_complete:
+                audit_details["no_transcript"] = True
+
             async with self.bot.database.sessions.begin() as session:
-                await tickets_db.mark_ticket_closed(
+                await tickets_db.record_close_audit_once(
                     session,
                     ticket.id,
+                    claim_token,
+                    guild_id=guild.id,
+                    event_type="ticket_auto_closed" if auto_close else "ticket_closed",
+                    actor_user_id=ticket.closed_by_user_id,
+                    subject_user_id=ticket.opener_user_id,
+                    details=audit_details,
+                    audited_at=closed_at,
+                )
+                closed_row = await tickets_db.mark_ticket_closed(
+                    session,
+                    ticket.id,
+                    claim_token=claim_token,
                     closed_at=closed_at,
                     close_reason=reason,
                     transcript_message_url=existing_url,
                 )
-                if not existing_url:
-                    await logging_db.record_bot_audit_event(
-                        session,
-                        guild.id,
-                        event_type="ticket_auto_closed" if auto_close else "ticket_closed",
-                        actor_user_id=ticket.closed_by_user_id,
-                        subject_user_id=ticket.opener_user_id,
-                        details={
-                            "ticket_id": str(ticket.id),
-                            "ticket_name": ticket_name,
-                            "reason": reason,
-                            "no_transcript": True,
-                        },
-                    )
+            if closed_row is None:
+                return TicketCloseResult(
+                    ok=False, message="Another worker took over closing this ticket."
+                )
             self._open_channel_ids.discard(ticket.channel_id)
             self._last_activity_write.pop(ticket.channel_id, None)
             self._pending_activity.pop(ticket.channel_id, None)
-            self._pending_role_reconciles.pop(ticket.id, None)
-            self._member_locks.pop(ticket.id, None)
             return TicketCloseResult(
                 ok=True,
                 message=f"Ticket #{ticket_name} marked closed.",
@@ -956,8 +1241,8 @@ class TicketService:
             )
 
         if channel is None:
-            # Transient lookup error (5xx, Forbidden, timeout): keep retryable, never closed.
-            await self._release_claim_safely(ticket.id, claimed_until)
+            # Transient lookup error (5xx, Forbidden, timeout): release claim so recovery retries.
+            await self._release_claim_safely(ticket.id, claim_token)
             return TicketCloseResult(
                 ok=False,
                 message=(
@@ -965,24 +1250,17 @@ class TicketService:
                 ),
             )
 
+        transcript_complete = bool(getattr(ticket, "transcript_complete", False))
         transcript_url: str | None = getattr(ticket, "transcript_message_url", None)
-        transcript_parts: list[str] | None = None
-        summary_embed: discord.Embed | None = None
-        saved_overwrites: list[
-            tuple[discord.Member | discord.Object, discord.PermissionOverwrite | None]
-        ] = []
-        audit_needed = transcript_url is None
+        close_audited_at = getattr(ticket, "close_audited_at", None)
+        transcript_channel: Any = None
 
-        if rules.transcripts_enabled and not transcript_url:
+        # Pre-validate transcript destination before locking channel read-only.
+        if rules.transcripts_enabled and not transcript_complete:
             if rules.transcript_channel_id is None:
-                async with self.bot.database.sessions.begin() as session:
-                    await tickets_db.revert_closing_to_open(session, ticket.id)
-                return TicketCloseResult(
-                    ok=False,
-                    message=(
-                        "Transcripts are enabled, but no transcript channel is configured. "
-                        "Ticket was kept open."
-                    ),
+                return await _rollback(
+                    "Transcripts are enabled, but no transcript channel is configured. "
+                    "Ticket was kept open."
                 )
 
             transcript_channel, _ = await self._resolve_text_channel(
@@ -996,15 +1274,42 @@ class TicketService:
                 guild, transcript_channel, is_ticket_channel=is_ticket_ch
             )
             if validation_error is not None:
-                async with self.bot.database.sessions.begin() as session:
-                    await tickets_db.revert_closing_to_open(session, ticket.id)
-                return TicketCloseResult(
-                    ok=False,
-                    message=f"{validation_error} Ticket was kept open so nothing is lost.",
+                return await _rollback(
+                    f"{validation_error} Ticket was kept open so nothing is lost."
                 )
 
-            # Lock channel read-only before reading history so no messages arrive mid-close.
-            saved_overwrites = await self._lock_ticket_channel_readonly(guild, channel, ticket)
+        # Design B: close requires the channel to be read-only before reading history.
+        if not transcript_complete and close_audited_at is None:
+            if await _renew() is None:
+                return TicketCloseResult(
+                    ok=False, message="Another worker took over closing this ticket."
+                )
+            reconciled = await self.reconcile_ticket_overwrites(ticket.id, guild=guild)
+            if not reconciled:
+                return await _rollback(
+                    "Could not lock the ticket channel read-only before closing. "
+                    "Ticket was kept open so no messages are missed."
+                )
+
+        # Design A: durable transcript upload with partial-upload cleanup & per-batch fencing.
+        if rules.transcripts_enabled and not transcript_complete:
+            assert transcript_channel is not None
+            leftover_ids = list(getattr(ticket, "transcript_message_ids", None) or ())
+            if leftover_ids:
+                if await _renew() is None:
+                    return TicketCloseResult(
+                        ok=False, message="Another worker took over closing this ticket."
+                    )
+                await self._delete_partial_transcript_messages(transcript_channel, leftover_ids)
+                async with self.bot.database.sessions.begin() as session:
+                    cleared = await tickets_db.clear_transcript_message_ids(
+                        session, ticket.id, claim_token
+                    )
+                if not cleared:
+                    return TicketCloseResult(
+                        ok=False, message="Another worker took over closing this ticket."
+                    )
+                ticket.transcript_message_ids = []
 
             try:
                 raw_messages: list[TranscriptMessage] = []
@@ -1014,15 +1319,8 @@ class TicketService:
                 LOGGER.warning(
                     "Failed to read history for ticket %s: %s", ticket.id, type(exc).__name__
                 )
-                await self._restore_ticket_channel_overwrites(channel, saved_overwrites)
-                async with self.bot.database.sessions.begin() as session:
-                    await tickets_db.revert_closing_to_open(session, ticket.id)
-                return TicketCloseResult(
-                    ok=False,
-                    message=(
-                        f"Could not read channel history ({type(exc).__name__}). "
-                        "Ticket was kept open."
-                    ),
+                return await _rollback(
+                    f"Could not read channel history ({type(exc).__name__}). Ticket was kept open."
                 )
 
             opener_label = (
@@ -1068,62 +1366,84 @@ class TicketService:
             )
             summary_embed = embed_from_summary_spec(summary_spec)
 
-            # Re-verify our close lease right before posting the transcript.
-            if claimed_until is not None:
-                async with self.bot.database.sessions.begin() as session:
-                    renewed = await tickets_db.renew_closing_ticket_claim(
-                        session, ticket.id, claimed_until
-                    )
-                if renewed is None:
-                    await self._restore_ticket_channel_overwrites(channel, saved_overwrites)
+            total_parts = len(transcript_parts)
+            first_url: str | None = None
+            batch_starts = list(range(0, total_parts, TRANSCRIPT_MAX_FILES_PER_MESSAGE))
+
+            for batch_idx, batch_start in enumerate(batch_starts):
+                # Renew lease before EVERY batch send.
+                if await _renew() is None:
                     return TicketCloseResult(
                         ok=False, message="Another worker took over closing this ticket."
                     )
-                claimed_until = renewed
 
-            try:
-                transcript_url = await self._send_transcript_parts(
-                    transcript_channel,
+                batch_parts = transcript_parts[
+                    batch_start : batch_start + TRANSCRIPT_MAX_FILES_PER_MESSAGE
+                ]
+                send_kwargs = self._build_transcript_batch_kwargs(
                     ticket_name=ticket_name,
-                    parts=transcript_parts,
+                    batch_start=batch_start,
+                    batch_parts=batch_parts,
+                    total_parts=total_parts,
                     summary_embed=summary_embed,
                 )
-            except (discord.HTTPException, TimeoutError) as exc:
-                LOGGER.warning(
-                    "Failed to post transcript for ticket %s to channel %s: %s",
-                    ticket.id,
-                    rules.transcript_channel_id,
-                    type(exc).__name__,
-                )
-                await self._restore_ticket_channel_overwrites(channel, saved_overwrites)
-                async with self.bot.database.sessions.begin() as session:
-                    await tickets_db.revert_closing_to_open(session, ticket.id)
-                return TicketCloseResult(
-                    ok=False,
-                    message=(
-                        f"Failed to post transcript ({type(exc).__name__}). "
-                        "Ticket was kept open so nothing is lost."
-                    ),
-                )
-
-            # Persist transcript_message_url immediately before delete so retries never re-upload.
-            if transcript_url:
-                async with self.bot.database.sessions.begin() as session:
-                    await tickets_db.set_ticket_transcript_url(
-                        session,
+                try:
+                    posted = await transcript_channel.send(**send_kwargs)
+                except (discord.HTTPException, TimeoutError) as exc:
+                    LOGGER.warning(
+                        "Failed to post transcript batch %d for ticket %s to channel %s: %s",
+                        batch_idx + 1,
                         ticket.id,
-                        transcript_url,
-                        claimed_until=claimed_until,
+                        rules.transcript_channel_id,
+                        type(exc).__name__,
                     )
-                ticket.transcript_message_url = transcript_url
+                    if batch_idx == 0:
+                        return await _rollback(
+                            f"Failed to post transcript ({type(exc).__name__}). "
+                            "Ticket was kept open so nothing is lost."
+                        )
+                    await self._release_claim_safely(ticket.id, claim_token)
+                    return TicketCloseResult(
+                        ok=False,
+                        message=(
+                            f"Failed to post transcript continuation ({type(exc).__name__}). "
+                            "Close will retry automatically."
+                        ),
+                    )
+
+                posted_id = getattr(posted, "id", None)
+                if batch_idx == 0:
+                    first_url = getattr(posted, "jump_url", None)
+
+                is_last_batch = batch_idx == len(batch_starts) - 1
+                if is_last_batch:
+                    async with self.bot.database.sessions.begin() as session:
+                        completed = await tickets_db.mark_transcript_complete(
+                            session,
+                            ticket.id,
+                            claim_token,
+                            first_url or "",
+                            last_message_id=int(posted_id) if posted_id is not None else None,
+                        )
+                    if not completed:
+                        return TicketCloseResult(
+                            ok=False, message="Another worker took over closing this ticket."
+                        )
+                    transcript_complete = True
+                    transcript_url = first_url
+                else:
+                    if posted_id is not None:
+                        async with self.bot.database.sessions.begin() as session:
+                            appended = await tickets_db.append_transcript_message_id(
+                                session, ticket.id, claim_token, int(posted_id)
+                            )
+                        if not appended:
+                            return TicketCloseResult(
+                                ok=False, message="Another worker took over closing this ticket."
+                            )
 
             # Best-effort DM to opener if enabled (never blocks the close).
-            if (
-                rules.dm_transcript_to_opener
-                and ticket.opener_user_id is not None
-                and transcript_parts is not None
-                and summary_embed is not None
-            ):
+            if rules.dm_transcript_to_opener and ticket.opener_user_id is not None:
                 try:
                     user = self.bot.get_user(ticket.opener_user_id)
                     if user is None:
@@ -1141,43 +1461,43 @@ class TicketService:
                         ticket.opener_user_id,
                     )
 
-        # Write audit event before deleting the channel (spec 8.3), once per ticket close.
-        if audit_needed:
-            audit_details: dict[str, Any] = {
-                "ticket_id": str(ticket.id),
-                "ticket_name": ticket_name,
-                "type_key": ticket_type.key,
-            }
-            if ticket.close_reason:
-                audit_details["reason"] = ticket.close_reason
-            if transcript_url:
-                audit_details["transcript_url"] = transcript_url
-            elif not rules.transcripts_enabled:
-                audit_details["no_transcript"] = True
+        # Idempotent audit in ONE transaction (guarded by close_audited_at IS NULL + token).
+        if await _renew() is None:
+            return TicketCloseResult(
+                ok=False, message="Another worker took over closing this ticket."
+            )
+        audit_details = {
+            "ticket_id": str(ticket.id),
+            "ticket_name": ticket_name,
+            "type_key": ticket_type.key,
+        }
+        if ticket.close_reason:
+            audit_details["reason"] = ticket.close_reason
+        if transcript_url:
+            audit_details["transcript_url"] = transcript_url
+        elif not rules.transcripts_enabled:
+            audit_details["no_transcript"] = True
 
-            async with self.bot.database.sessions.begin() as session:
-                await logging_db.record_bot_audit_event(
-                    session,
-                    guild.id,
-                    event_type="ticket_auto_closed" if auto_close else "ticket_closed",
-                    actor_user_id=ticket.closed_by_user_id,
-                    subject_user_id=ticket.opener_user_id,
-                    details=audit_details,
-                )
+        async with self.bot.database.sessions.begin() as session:
+            await tickets_db.record_close_audit_once(
+                session,
+                ticket.id,
+                claim_token,
+                guild_id=guild.id,
+                event_type="ticket_auto_closed" if auto_close else "ticket_closed",
+                actor_user_id=ticket.closed_by_user_id,
+                subject_user_id=ticket.opener_user_id,
+                details=audit_details,
+                audited_at=closed_at,
+            )
 
-        # Re-verify lease right before deleting the channel.
-        if claimed_until is not None:
-            async with self.bot.database.sessions.begin() as session:
-                renewed = await tickets_db.renew_closing_ticket_claim(
-                    session, ticket.id, claimed_until
-                )
-            if renewed is None:
-                return TicketCloseResult(
-                    ok=False, message="Another worker took over closing this ticket."
-                )
-            claimed_until = renewed
+        # Renew lease right before deleting the channel.
+        if await _renew() is None:
+            return TicketCloseResult(
+                ok=False, message="Another worker took over closing this ticket."
+            )
 
-        # Delete the channel; ONLY confirmed 404 (or successful delete) allows marking closed.
+        # Delete the channel; ONLY confirmed NotFound or successful delete allows marking closed.
         try:
             delete_fn = getattr(channel, "delete", None)
             if delete_fn is not None:
@@ -1186,192 +1506,44 @@ class TicketService:
             pass
         except (discord.HTTPException, TimeoutError) as exc:
             LOGGER.warning(
-                "Transcript posted for ticket %s but channel deletion failed: %s",
+                "Channel deletion failed for ticket %s: %s",
                 ticket.id,
                 type(exc).__name__,
             )
-            await self._release_claim_safely(ticket.id, claimed_until)
+            await self._release_claim_safely(ticket.id, claim_token)
             return TicketCloseResult(
                 ok=False,
                 message=(
                     f"Channel deletion failed ({type(exc).__name__}). "
-                    "The transcript is saved and deletion will retry automatically."
+                    "Deletion will retry automatically."
                 ),
                 transcript_url=transcript_url,
             )
 
+        # Fenced finalize to closed.
         async with self.bot.database.sessions.begin() as session:
-            await tickets_db.mark_ticket_closed(
+            closed_row = await tickets_db.mark_ticket_closed(
                 session,
                 ticket.id,
+                claim_token=claim_token,
                 closed_at=closed_at,
                 transcript_message_url=transcript_url,
+            )
+        if closed_row is None:
+            return TicketCloseResult(
+                ok=False, message="Another worker took over closing this ticket."
             )
 
         self._open_channel_ids.discard(ticket.channel_id)
         self._last_activity_write.pop(ticket.channel_id, None)
         self._pending_activity.pop(ticket.channel_id, None)
-        self._pending_role_reconciles.pop(ticket.id, None)
-        self._member_locks.pop(ticket.id, None)
         return TicketCloseResult(
             ok=True,
             message=f"Ticket #{ticket_name} closed.",
             transcript_url=transcript_url,
         )
 
-    # --- Manage-role overwrite reconciliation & setup transcript sync --------
-
-    async def _apply_role_reconcile_to_channel(
-        self,
-        guild: discord.Guild,
-        channel: Any,
-        *,
-        removed_role_ids: Collection[int],
-        added_role_ids: Collection[int],
-    ) -> bool:
-        set_perms = getattr(channel, "set_permissions", None)
-        if not callable(set_perms):
-            return False
-
-        manager_overwrite = discord.PermissionOverwrite(
-            **{perm: True for perm in MANAGER_ALLOW_PERMS}
-        )
-        ok = True
-        for rid in removed_role_ids:
-            target: discord.Role | discord.Object = guild.get_role(rid) or discord.Object(
-                id=rid, type=discord.Role
-            )
-            try:
-                await set_perms(
-                    target,
-                    overwrite=None,
-                    reason="Ticket type manage role removed",
-                )
-            except discord.NotFound:
-                continue
-            except (discord.HTTPException, TimeoutError) as exc:
-                LOGGER.warning("Failed to remove role %s overwrite on %s: %s", rid, channel.id, exc)
-                ok = False
-
-        for rid in added_role_ids:
-            role = guild.get_role(rid)
-            if role is None:
-                continue
-            try:
-                await set_perms(
-                    role,
-                    overwrite=manager_overwrite,
-                    reason="Ticket type manage role added",
-                )
-            except (discord.HTTPException, TimeoutError) as exc:
-                LOGGER.warning("Failed to add role %s overwrite on %s: %s", rid, channel.id, exc)
-                ok = False
-        return ok
-
-    def _queue_role_reconcile(
-        self,
-        ticket_id: uuid.UUID,
-        removed_role_ids: Collection[int],
-        added_role_ids: Collection[int],
-    ) -> None:
-        rem, add = self._pending_role_reconciles.get(ticket_id, (set(), set()))
-        rem_set = (rem | set(removed_role_ids)) - set(added_role_ids)
-        add_set = (add | set(added_role_ids)) - set(removed_role_ids)
-        if rem_set or add_set:
-            self._pending_role_reconciles[ticket_id] = (rem_set, add_set)
-        else:
-            self._pending_role_reconciles.pop(ticket_id, None)
-
-    async def reconcile_type_manage_roles(
-        self,
-        guild: discord.Guild,
-        type_id: uuid.UUID,
-        *,
-        removed_role_ids: Collection[int] = (),
-        added_role_ids: Collection[int] = (),
-    ) -> tuple[int, int]:
-        """Reconcile Discord channel overwrites on all open tickets of ``type_id``.
-
-        Returns ``(updated_count, failed_count)``. Failed tickets are queued for retry
-        on the next recovery tick.
-        """
-        removed = set(removed_role_ids)
-        added = set(added_role_ids)
-        if not removed and not added:
-            return 0, 0
-
-        async with self.bot.database.sessions() as session:
-            open_tickets = await tickets_db.list_open_tickets_for_type(session, type_id)
-
-        updated = 0
-        failed = 0
-        for ticket in open_tickets:
-            channel, definitely_deleted = await self._resolve_text_channel(guild, ticket.channel_id)
-            if definitely_deleted:
-                continue
-            if channel is None:
-                failed += 1
-                self._queue_role_reconcile(ticket.id, removed, added)
-                continue
-            ok = await self._apply_role_reconcile_to_channel(
-                guild, channel, removed_role_ids=removed, added_role_ids=added
-            )
-            if ok:
-                updated += 1
-            else:
-                failed += 1
-                self._queue_role_reconcile(ticket.id, removed, added)
-        return updated, failed
-
-    async def sync_setup_transcript_channel_role(
-        self,
-        guild: discord.Guild,
-        role: discord.Role,
-        *,
-        granted: bool,
-    ) -> bool:
-        """Keep the setup-created transcript channel synced with ``manage_tickets`` grants."""
-        async with self.bot.database.sessions() as session:
-            settings = await tickets_db.get_ticket_settings(session, guild.id)
-        setup_channel_id = (
-            getattr(settings, "setup_transcript_channel_id", None) if settings is not None else None
-        )
-        if setup_channel_id is None:
-            return False
-
-        channel, _ = await self._resolve_text_channel(guild, setup_channel_id)
-        if channel is None:
-            return False
-        set_perms = getattr(channel, "set_permissions", None)
-        if not callable(set_perms):
-            return False
-
-        try:
-            if granted:
-                await set_perms(
-                    role,
-                    view_channel=True,
-                    read_message_history=True,
-                    reason="manage_tickets capability granted",
-                )
-            else:
-                await set_perms(
-                    role,
-                    overwrite=None,
-                    reason="manage_tickets capability revoked",
-                )
-            return True
-        except (discord.HTTPException, TimeoutError) as exc:
-            LOGGER.warning(
-                "Failed to sync setup transcript channel %s for role %s (granted=%s): %s",
-                setup_channel_id,
-                role.id,
-                granted,
-                type(exc).__name__,
-            )
-            return False
-
-    # --- Add / remove member (Q2) --------------------------------------------
+    # --- Add / remove member (Q2, Design B) ----------------------------------
 
     async def add_member(
         self,
@@ -1405,51 +1577,43 @@ class TicketService:
             )
 
         ticket_name = format_ticket_channel_name(ticket_type.key, ticket.number)
-        async with self._get_member_lock(ticket.id):
-            # Update DB first under row lock (enforces open status, dedup, and 10-member cap).
-            try:
-                async with self.bot.database.sessions.begin() as session:
-                    row, changed = await tickets_db.add_ticket_member(session, ticket.id, target.id)
-            except TicketMemberLimitError as exc:
-                return TicketMemberResult(ok=False, message=str(exc))
-
-            if row is None:
-                return TicketMemberResult(ok=False, message="This channel is not an open ticket.")
-            if not changed:
-                return TicketMemberResult(
-                    ok=True, message=f"{target.mention} already had access to this ticket."
-                )
-
-            try:
-                await channel.set_permissions(
-                    target,
-                    **{perm: True for perm in OPENER_ALLOW_PERMS},
-                    reason=f"Added to ticket by {actor} ({actor.id})",
-                )
-            except (discord.HTTPException, TimeoutError) as exc:
-                # Revert DB row so DB and Discord stay consistent.
-                with contextlib.suppress(Exception):
-                    async with self.bot.database.sessions.begin() as session:
-                        await tickets_db.remove_ticket_member(session, ticket.id, target.id)
-                return TicketMemberResult(
-                    ok=False,
-                    message=f"Failed to update channel permissions ({type(exc).__name__}).",
-                )
-
+        # Update DB under SELECT ... FOR UPDATE (serializes with open -> closing),
+        # marking overwrites_dirty=True and recording the audit in the same transaction.
+        try:
             async with self.bot.database.sessions.begin() as session:
-                await logging_db.record_bot_audit_event(
-                    session,
-                    guild.id,
-                    event_type="ticket_member_added",
-                    actor_user_id=actor.id,
-                    subject_user_id=target.id,
-                    details={
-                        "ticket_id": str(ticket.id),
-                        "ticket_name": ticket_name,
-                        "channel_id": channel.id,
-                    },
-                )
+                row, changed = await tickets_db.add_ticket_member(session, ticket.id, target.id)
+                if row is not None and changed:
+                    await logging_db.record_bot_audit_event(
+                        session,
+                        guild.id,
+                        event_type="ticket_member_added",
+                        actor_user_id=actor.id,
+                        subject_user_id=target.id,
+                        details={
+                            "ticket_id": str(ticket.id),
+                            "ticket_name": ticket_name,
+                            "channel_id": channel.id,
+                        },
+                    )
+        except TicketMemberLimitError as exc:
+            return TicketMemberResult(ok=False, message=str(exc))
 
+        if row is None:
+            return TicketMemberResult(ok=False, message="This channel is not an open ticket.")
+        if not changed:
+            return TicketMemberResult(
+                ok=True, message=f"{target.mention} already had access to this ticket."
+            )
+
+        synced = await self.reconcile_ticket_overwrites(ticket.id, guild=guild)
+        if not synced:
+            return TicketMemberResult(
+                ok=True,
+                message=(
+                    f"Added {target.mention} to this ticket. "
+                    "Discord channel sync pending; will retry automatically."
+                ),
+            )
         return TicketMemberResult(ok=True, message=f"Added {target.mention} to this ticket.")
 
     async def remove_member(
@@ -1481,34 +1645,9 @@ class TicketService:
             )
 
         ticket_name = format_ticket_channel_name(ticket_type.key, ticket.number)
-        async with self._get_member_lock(ticket.id):
-            async with self.bot.database.sessions.begin() as session:
-                row, changed = await tickets_db.remove_ticket_member(session, ticket.id, target.id)
-
-            if row is None:
-                return TicketMemberResult(ok=False, message="This channel is not an open ticket.")
-            if not changed:
-                return TicketMemberResult(
-                    ok=True, message=f"{target.mention} was not on the added-members list."
-                )
-
-            try:
-                await channel.set_permissions(
-                    target,
-                    overwrite=None,
-                    reason=f"Removed from ticket by {actor} ({actor.id})",
-                )
-            except (discord.HTTPException, TimeoutError) as exc:
-                # Revert DB row so DB and Discord stay consistent.
-                with contextlib.suppress(Exception):
-                    async with self.bot.database.sessions.begin() as session:
-                        await tickets_db.add_ticket_member(session, ticket.id, target.id)
-                return TicketMemberResult(
-                    ok=False,
-                    message=f"Failed to update channel permissions ({type(exc).__name__}).",
-                )
-
-            async with self.bot.database.sessions.begin() as session:
+        async with self.bot.database.sessions.begin() as session:
+            row, changed = await tickets_db.remove_ticket_member(session, ticket.id, target.id)
+            if row is not None and changed:
                 await logging_db.record_bot_audit_event(
                     session,
                     guild.id,
@@ -1522,6 +1661,22 @@ class TicketService:
                     },
                 )
 
+        if row is None:
+            return TicketMemberResult(ok=False, message="This channel is not an open ticket.")
+        if not changed:
+            return TicketMemberResult(
+                ok=True, message=f"{target.mention} was not on the added-members list."
+            )
+
+        synced = await self.reconcile_ticket_overwrites(ticket.id, guild=guild)
+        if not synced:
+            return TicketMemberResult(
+                ok=True,
+                message=(
+                    f"Removed {target.mention} from this ticket. "
+                    "Discord channel sync pending; will retry automatically."
+                ),
+            )
         return TicketMemberResult(ok=True, message=f"Removed {target.mention} from this ticket.")
 
     # --- Listeners & recovery loop (Q7, section 8.4) -------------------------
@@ -1529,7 +1684,7 @@ class TicketService:
     async def handle_channel_deleted(self, channel_id: int) -> bool:
         """Mark an ``open`` ticket closed immediately if its Discord channel was deleted manually.
 
-        Never overwrites a ticket in ``closing`` state or with a ``transcript_message_url``,
+        Never overwrites a ticket in ``closing`` state or with a completed transcript,
         so the bot's own channel deletion during close preserves transcript URL and metadata.
         """
         self._open_channel_ids.discard(channel_id)
@@ -1541,13 +1696,14 @@ class TicketService:
             if (
                 ticket is None
                 or ticket.status != TicketStatus.OPEN.value
-                or getattr(ticket, "transcript_message_url", None) is not None
+                or getattr(ticket, "transcript_complete", False)
             ):
                 return False
             closed_row = await tickets_db.mark_ticket_closed(
                 session,
                 ticket.id,
                 close_reason="channel deleted manually",
+                close_kind=TicketCloseKind.CHANNEL_MISSING.value,
                 only_if_open=True,
             )
             if closed_row is None:
@@ -1622,12 +1778,40 @@ class TicketService:
         return updated
 
     async def run_recovery_tick(self, *, now_utc: datetime | None = None) -> dict[str, int]:
-        """Run one recovery pass: flush activity, resume closing, sync roles, check inactivity."""
+        """Run one recovery pass: flush activity, sync dirty channels, resume closing, idle."""
         now = now_utc or datetime.now(UTC)
-        stats = {"resumed": 0, "deleted": 0, "warned": 0, "auto_closed": 0}
+        stats = {
+            "resumed": 0,
+            "deleted": 0,
+            "warned": 0,
+            "auto_closed": 0,
+            "reconciled": 0,
+            "transcript_reconciled": 0,
+        }
 
         # Flush buffered activity timestamps before evaluating inactivity.
         await self.flush_pending_activity()
+
+        # Reconcile dirty setup transcript channels (Design B).
+        try:
+            async with self.bot.database.sessions() as session:
+                dirty_settings = await tickets_db.list_dirty_transcript_settings(session)
+        except Exception:
+            LOGGER.exception("Failed to list dirty transcript settings during recovery")
+            dirty_settings = []
+
+        for setting in dirty_settings:
+            guild = self.bot.get_guild(setting.guild_id)
+            if guild is None:
+                continue
+            try:
+                if await self.reconcile_transcript_overwrites(guild):
+                    stats["transcript_reconciled"] += 1
+            except Exception:
+                LOGGER.exception(
+                    "Failed to reconcile transcript channel overwrites for guild %s",
+                    setting.guild_id,
+                )
 
         async with self.bot.database.sessions() as session:
             active = await tickets_db.list_active_tickets_with_types(session)
@@ -1640,100 +1824,102 @@ class TicketService:
             if guild is None:
                 continue
 
-            rules = resolve_rules(
-                tickets_db.rule_layer_from_settings(ticket_settings),
-                tickets_db.rule_layer_from_type(ticket_type),
-            )
+            try:
+                rules = resolve_rules(
+                    tickets_db.rule_layer_from_settings(ticket_settings),
+                    tickets_db.rule_layer_from_type(ticket_type),
+                )
 
-            if ticket.status == TicketStatus.CLOSING.value:
-                existing_claim = getattr(ticket, "close_claimed_until", None)
-                if isinstance(existing_claim, datetime):
-                    claim_utc = (
-                        existing_claim.replace(tzinfo=UTC)
-                        if existing_claim.tzinfo is None
-                        else existing_claim.astimezone(UTC)
-                    )
-                    if claim_utc > now:
+                if ticket.status == TicketStatus.CLOSING.value:
+                    existing_claim = getattr(ticket, "close_claimed_until", None)
+                    if isinstance(existing_claim, datetime):
+                        claim_utc = (
+                            existing_claim.replace(tzinfo=UTC)
+                            if existing_claim.tzinfo is None
+                            else existing_claim.astimezone(UTC)
+                        )
+                        if claim_utc > now:
+                            continue
+
+                    async with self.bot.database.sessions.begin() as session:
+                        claimed_ticket = await tickets_db.claim_closing_ticket(session, ticket.id)
+                    if claimed_ticket is None:
                         continue
 
-                async with self.bot.database.sessions.begin() as session:
-                    claimed = await tickets_db.claim_closing_ticket(session, ticket.id)
-                if claimed is None:
-                    continue
-                claimed_dt = claimed if isinstance(claimed, datetime) else None
-
-                res = await self._finish_closing_ticket(
-                    guild,
-                    ticket,
-                    ticket_type,
-                    rules,
-                    auto_close=False,
-                    claimed_until=claimed_dt,
-                )
-                if res.ok:
-                    stats["resumed"] += 1
-                continue
-
-            # Open ticket: verify channel still exists.
-            channel, definitely_deleted = await self._resolve_text_channel(guild, ticket.channel_id)
-            if definitely_deleted:
-                if await self.handle_channel_deleted(ticket.channel_id):
-                    stats["deleted"] += 1
-                continue
-            if channel is None:
-                continue
-
-            # Retry any pending manage-role overwrite reconciliations.
-            pending_roles = self._pending_role_reconciles.get(ticket.id)
-            if pending_roles is not None:
-                rem_roles, add_roles = pending_roles
-                if await self._apply_role_reconcile_to_channel(
-                    guild, channel, removed_role_ids=rem_roles, added_role_ids=add_roles
-                ):
-                    self._pending_role_reconciles.pop(ticket.id, None)
-
-            # Evaluate inactivity (75% warn, 100% auto-close) with conditional DB updates.
-            action = evaluate_inactivity(
-                ticket.last_activity_at,
-                now,
-                rules.inactivity_close_hours,
-                already_warned=ticket.inactivity_warned_at is not None,
-            )
-            if action is InactivityAction.WARN and rules.inactivity_close_hours:
-                warn_cutoff = now - timedelta(
-                    hours=rules.inactivity_close_hours * INACTIVITY_WARN_FRACTION
-                )
-                async with self.bot.database.sessions.begin() as session:
-                    marked = await tickets_db.mark_inactivity_warned(
-                        session,
-                        ticket.id,
-                        now_utc=now,
-                        last_activity_cutoff=warn_cutoff,
+                    # Always use the fresh claimed row (never the pre-claim snapshot).
+                    res = await self._finish_closing_ticket(
+                        guild,
+                        claimed_ticket,
+                        ticket_type,
+                        rules,
                     )
-                if marked:
-                    try:
-                        await channel.send(
-                            f"This ticket has been inactive and will auto-close after "
-                            f"**{rules.inactivity_close_hours} hour(s)** of inactivity. "
-                            "Send a message to keep it open.",
-                            allowed_mentions=discord.AllowedMentions.none(),
-                        )
-                        stats["warned"] += 1
-                    except discord.HTTPException:
-                        LOGGER.warning("Failed to send inactivity warning in ticket %s", ticket.id)
-            elif action is InactivityAction.CLOSE and rules.inactivity_close_hours:
-                close_cutoff = now - timedelta(hours=rules.inactivity_close_hours)
-                res = await self.close_ticket(
-                    guild,
-                    ticket.id,
-                    actor_user_id=None,
-                    actor_role_ids=(),
-                    reason=f"Auto-closed after {rules.inactivity_close_hours}h of inactivity",
-                    auto_close=True,
-                    bypass_auth=True,
-                    last_activity_cutoff=close_cutoff,
+                    if res.ok:
+                        stats["resumed"] += 1
+                    continue
+
+                # Open ticket: verify channel still exists.
+                channel, definitely_deleted = await self._resolve_text_channel(
+                    guild, ticket.channel_id
                 )
-                if res.ok:
-                    stats["auto_closed"] += 1
+                if definitely_deleted:
+                    if await self.handle_channel_deleted(ticket.channel_id):
+                        stats["deleted"] += 1
+                    continue
+                if channel is None:
+                    continue
+
+                # Reconcile dirty channel overwrites from DB desired state (Design B).
+                if getattr(
+                    ticket, "overwrites_dirty", False
+                ) and await self.reconcile_ticket_overwrites(ticket.id, guild=guild):
+                    stats["reconciled"] += 1
+
+                # Evaluate inactivity (75% warn, 100% auto-close) with conditional DB updates.
+                action = evaluate_inactivity(
+                    ticket.last_activity_at,
+                    now,
+                    rules.inactivity_close_hours,
+                    already_warned=ticket.inactivity_warned_at is not None,
+                )
+                if action is InactivityAction.WARN and rules.inactivity_close_hours:
+                    warn_cutoff = now - timedelta(
+                        hours=rules.inactivity_close_hours * INACTIVITY_WARN_FRACTION
+                    )
+                    async with self.bot.database.sessions.begin() as session:
+                        marked = await tickets_db.mark_inactivity_warned(
+                            session,
+                            ticket.id,
+                            now_utc=now,
+                            last_activity_cutoff=warn_cutoff,
+                        )
+                    if marked:
+                        try:
+                            await channel.send(
+                                f"This ticket has been inactive and will auto-close after "
+                                f"**{rules.inactivity_close_hours} hour(s)** of inactivity. "
+                                "Send a message to keep it open.",
+                                allowed_mentions=discord.AllowedMentions.none(),
+                            )
+                            stats["warned"] += 1
+                        except discord.HTTPException:
+                            LOGGER.warning(
+                                "Failed to send inactivity warning in ticket %s", ticket.id
+                            )
+                elif action is InactivityAction.CLOSE and rules.inactivity_close_hours:
+                    close_cutoff = now - timedelta(hours=rules.inactivity_close_hours)
+                    res = await self.close_ticket(
+                        guild,
+                        ticket.id,
+                        actor_user_id=None,
+                        actor_role_ids=(),
+                        reason=f"Auto-closed after {rules.inactivity_close_hours}h of inactivity",
+                        auto_close=True,
+                        bypass_auth=True,
+                        last_activity_cutoff=close_cutoff,
+                    )
+                    if res.ok:
+                        stats["auto_closed"] += 1
+            except Exception:
+                LOGGER.exception("Recovery tick failed for ticket %s", ticket.id)
 
         return stats

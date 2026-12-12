@@ -70,6 +70,12 @@ class TicketStatus(StrEnum):
     CLOSED = "closed"
 
 
+class TicketCloseKind(StrEnum):
+    MANUAL = "manual"
+    AUTO_INACTIVE = "auto_inactive"
+    CHANNEL_MISSING = "channel_missing"
+
+
 class InactivityAction(StrEnum):
     NONE = "none"
     WARN = "warn"
@@ -449,6 +455,10 @@ def can_close_ticket(
 OPENER_ALLOW_PERMS: frozenset[str] = frozenset(
     {"view_channel", "send_messages", "read_message_history", "attach_files"}
 )
+OPENER_READONLY_ALLOW_PERMS: frozenset[str] = frozenset(
+    {"view_channel", "read_message_history", "attach_files"}
+)
+OPENER_READONLY_DENY_PERMS: frozenset[str] = frozenset({"send_messages"})
 MANAGER_ALLOW_PERMS: frozenset[str] = frozenset(
     {"view_channel", "send_messages", "read_message_history", "attach_files", "manage_messages"}
 )
@@ -464,6 +474,16 @@ BOT_ALLOW_PERMS: frozenset[str] = frozenset(
         "manage_permissions",
     }
 )
+TRANSCRIPT_BOT_ALLOW_PERMS: frozenset[str] = frozenset(
+    {
+        "view_channel",
+        "send_messages",
+        "embed_links",
+        "attach_files",
+        "read_message_history",
+    }
+)
+TRANSCRIPT_VIEWER_ALLOW_PERMS: frozenset[str] = frozenset({"view_channel", "read_message_history"})
 
 
 def build_ticket_overwrite_plan(
@@ -473,8 +493,13 @@ def build_ticket_overwrite_plan(
     opener_user_id: int | None,
     manage_role_ids: Collection[int],
     added_user_ids: Collection[int] = (),
+    read_only: bool = False,
 ) -> TicketOverwritePlan:
-    """Build the exact permission-overwrite plan for a ticket channel (T3, Q2, section 8.1)."""
+    """Build the exact permission-overwrite plan for a ticket channel (T3, Q2, section 8.1).
+
+    When ``read_only`` is True (ticket is in ``closing`` status), the opener and
+    added members are granted view-only access with ``send_messages=False``.
+    """
     entries: list[OverwriteEntry] = [
         OverwriteEntry(
             target_kind="everyone",
@@ -504,6 +529,9 @@ def build_ticket_overwrite_plan(
             )
         )
 
+    member_allow = OPENER_READONLY_ALLOW_PERMS if read_only else OPENER_ALLOW_PERMS
+    member_deny = OPENER_READONLY_DENY_PERMS if read_only else frozenset()
+
     seen_members: set[int] = {bot_user_id}
     if opener_user_id is not None and opener_user_id not in seen_members:
         seen_members.add(opener_user_id)
@@ -511,8 +539,8 @@ def build_ticket_overwrite_plan(
             OverwriteEntry(
                 target_kind="member",
                 target_id=opener_user_id,
-                allow=OPENER_ALLOW_PERMS,
-                deny=frozenset(),
+                allow=member_allow,
+                deny=member_deny,
             )
         )
 
@@ -524,7 +552,57 @@ def build_ticket_overwrite_plan(
             OverwriteEntry(
                 target_kind="member",
                 target_id=uid,
-                allow=OPENER_ALLOW_PERMS,
+                allow=member_allow,
+                deny=member_deny,
+            )
+        )
+
+    return TicketOverwritePlan(entries=tuple(entries))
+
+
+def build_transcript_overwrite_plan(
+    *,
+    guild_id: int,
+    bot_user_id: int,
+    guild_owner_id: int | None,
+    manage_tickets_role_ids: Collection[int],
+) -> TicketOverwritePlan:
+    """Build the desired overwrite plan for the setup-created transcript channel."""
+    entries: list[OverwriteEntry] = [
+        OverwriteEntry(
+            target_kind="everyone",
+            target_id=guild_id,
+            allow=frozenset(),
+            deny=frozenset({"view_channel"}),
+        ),
+        OverwriteEntry(
+            target_kind="bot",
+            target_id=bot_user_id,
+            allow=TRANSCRIPT_BOT_ALLOW_PERMS,
+            deny=frozenset(),
+        ),
+    ]
+
+    if guild_owner_id is not None and guild_owner_id != bot_user_id:
+        entries.append(
+            OverwriteEntry(
+                target_kind="member",
+                target_id=guild_owner_id,
+                allow=TRANSCRIPT_VIEWER_ALLOW_PERMS,
+                deny=frozenset(),
+            )
+        )
+
+    seen_roles: set[int] = set()
+    for role_id in manage_tickets_role_ids:
+        if role_id == guild_id or role_id in seen_roles:
+            continue
+        seen_roles.add(role_id)
+        entries.append(
+            OverwriteEntry(
+                target_kind="role",
+                target_id=role_id,
+                allow=TRANSCRIPT_VIEWER_ALLOW_PERMS,
                 deny=frozenset(),
             )
         )

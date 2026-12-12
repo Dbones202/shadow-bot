@@ -1045,13 +1045,9 @@ class TicketsCog(commands.Cog):
         if target == "manage" and old_ids != new_ids and interaction.guild is not None:
             await interaction.response.defer(ephemeral=True)
             deferred = True
-            removed_roles = set(old_ids) - set(new_ids)
-            added_roles = set(new_ids) - set(old_ids)
-            updated_count, failed_count = await self.service.reconcile_type_manage_roles(
+            updated_count, failed_count = await self.service.reconcile_type_tickets(
                 interaction.guild,
                 row.id,
-                removed_role_ids=removed_roles,
-                added_role_ids=added_roles,
             )
             if updated_count or failed_count:
                 notes.append(
@@ -1382,61 +1378,62 @@ class TicketsCog(commands.Cog):
         ]
         total_messages = len(message_chunks)
 
-        first_embed = _build_panel_embed(
-            message_chunks[0],
-            page_suffix=f"1/{total_messages}" if total_messages > 1 else None,
-        )
-        first_view = TicketPanelView(interaction.guild.id, message_chunks[0], page_offset=0)
+        old_channel_id = settings.panel_channel_id if settings is not None else None
+        old_message_ids = list(getattr(settings, "panel_message_ids", None) or ())
+        same_channel = old_channel_id == channel.id
 
-        panel_msg: discord.Message | None = None
-        if (
-            settings is not None
-            and settings.panel_channel_id == channel.id
-            and settings.panel_message_id is not None
-        ):
-            try:
-                existing = await channel.fetch_message(settings.panel_message_id)
-                panel_msg = await existing.edit(embed=first_embed, view=first_view)
-            except discord.HTTPException:
-                panel_msg = None
-
-        if panel_msg is None:
-            try:
-                panel_msg = await channel.send(
-                    embed=first_embed,
-                    view=first_view,
-                    allowed_mentions=discord.AllowedMentions.none(),
-                )
-            except discord.HTTPException as exc:
-                await interaction.response.send_message(
-                    f"Failed to post the ticket panel ({type(exc).__name__}).", ephemeral=True
-                )
-                return
-
-        for msg_idx, chunk in enumerate(message_chunks[1:], start=1):
-            extra_embed = _build_panel_embed(chunk, page_suffix=f"{msg_idx + 1}/{total_messages}")
-            extra_view = TicketPanelView(
+        new_message_ids: list[int] = []
+        for msg_idx, chunk in enumerate(message_chunks):
+            embed = _build_panel_embed(
+                chunk,
+                page_suffix=f"{msg_idx + 1}/{total_messages}" if total_messages > 1 else None,
+            )
+            view = TicketPanelView(
                 interaction.guild.id,
                 chunk,
                 page_offset=msg_idx * PANEL_MAX_SELECTS_PER_MESSAGE,
             )
-            try:
-                await channel.send(
-                    embed=extra_embed,
-                    view=extra_view,
-                    allowed_mentions=discord.AllowedMentions.none(),
-                )
-            except discord.HTTPException as exc:
-                await interaction.response.send_message(
-                    f"Posted part 1 of the panel, but failed on part {msg_idx + 1} "
-                    f"({type(exc).__name__}).",
-                    ephemeral=True,
-                )
-                return
+
+            posted: discord.Message | None = None
+            if same_channel and msg_idx < len(old_message_ids):
+                try:
+                    existing = await channel.fetch_message(old_message_ids[msg_idx])
+                    posted = await existing.edit(embed=embed, view=view)
+                except discord.HTTPException:
+                    posted = None
+
+            if posted is None:
+                try:
+                    posted = await channel.send(
+                        embed=embed,
+                        view=view,
+                        allowed_mentions=discord.AllowedMentions.none(),
+                    )
+                except discord.HTTPException as exc:
+                    prefix = (
+                        f"Posted {len(new_message_ids)} part(s) of the panel, "
+                        f"but failed on part {msg_idx + 1}"
+                        if new_message_ids
+                        else "Failed to post the ticket panel"
+                    )
+                    await interaction.response.send_message(
+                        f"{prefix} ({type(exc).__name__}).",
+                        ephemeral=True,
+                    )
+                    return
+
+            new_message_ids.append(posted.id)
+
+        # Delete any leftover continuation messages from a previous larger panel in this channel.
+        if same_channel and len(old_message_ids) > len(new_message_ids):
+            for stale_id in old_message_ids[len(new_message_ids) :]:
+                with contextlib.suppress(discord.HTTPException, TimeoutError):
+                    stale_msg = await channel.fetch_message(stale_id)
+                    await stale_msg.delete()
 
         async with self.bot.database.sessions.begin() as session:
             await tickets_db.set_panel_location(
-                session, interaction.guild.id, channel.id, panel_msg.id
+                session, interaction.guild.id, channel.id, new_message_ids
             )
             await logging_db.record_bot_audit_event(
                 session,
@@ -1446,10 +1443,10 @@ class TicketsCog(commands.Cog):
                 details={
                     "setting": "panel",
                     "old": {
-                        "channel_id": settings.panel_channel_id if settings else None,
-                        "message_id": settings.panel_message_id if settings else None,
+                        "channel_id": old_channel_id,
+                        "message_ids": old_message_ids,
                     },
-                    "new": {"channel_id": channel.id, "message_id": panel_msg.id},
+                    "new": {"channel_id": channel.id, "message_ids": new_message_ids},
                 },
             )
 
