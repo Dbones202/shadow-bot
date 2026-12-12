@@ -164,6 +164,14 @@ DEFAULT_CURRENCY_STYLE = CurrencyStyle(symbol="🪙", singular="coin", plural="c
 
 
 @dataclass(frozen=True, slots=True)
+class LogFileAttachment:
+    """Pure representation of a UTF-8 text file attached alongside a log embed."""
+
+    filename: str
+    content: str
+
+
+@dataclass(frozen=True, slots=True)
 class LogEmbedSpec:
     """Pure representation of a Discord embed for channel posting."""
 
@@ -172,6 +180,7 @@ class LogEmbedSpec:
     fields: tuple[tuple[str, str, bool], ...] = ()
     color_kind: str = "info"
     footer: str | None = None
+    attachment: LogFileAttachment | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -343,6 +352,80 @@ def render_message_content_fields(
     return fields
 
 
+def build_channel_mode_content_attachment(
+    mode: MessageContentMode | str,
+    event_type: str,
+    content: dict[str, Any] | None,
+    details: dict[str, Any],
+) -> LogFileAttachment | None:
+    """Return a UTF-8 ``.txt`` attachment when channel-mode content exceeds embed field limits.
+
+    In ``channel`` mode (D2) the Discord post is the only complete copy of message
+    text, so any ``before``/``after``/``content`` (or attachment list) longer than
+    ``EMBED_FIELD_LIMIT`` is attached in full alongside the truncated embed preview.
+    """
+    resolved = mode if isinstance(mode, MessageContentMode) else MessageContentMode(mode)
+    if resolved is not MessageContentMode.CHANNEL:
+        return None
+    if details.get("content_unavailable") or not content:
+        return None
+    if event_type not in {"message_edit", "message_delete"}:
+        return None
+
+    overflow = False
+    sections: list[str] = []
+
+    if event_type == "message_edit":
+        before = content.get("before")
+        after = content.get("after")
+        before_str = str(before) if before else "(empty)"
+        after_str = str(after) if after else "(empty)"
+        if (before and len(str(before)) > EMBED_FIELD_LIMIT) or (
+            after and len(str(after)) > EMBED_FIELD_LIMIT
+        ):
+            overflow = True
+        sections.append(f"Before:\n{before_str}")
+        sections.append(f"After:\n{after_str}")
+
+        before_atts = content.get("attachments_before")
+        after_atts = content.get("attachments_after")
+        if isinstance(before_atts, list) or isinstance(after_atts, list):
+            b_list = [str(u) for u in (before_atts or [])]
+            a_list = [str(u) for u in (after_atts or [])]
+            removed = [u for u in b_list if u not in a_list]
+            added = [u for u in a_list if u not in b_list]
+            att_parts: list[str] = []
+            if removed:
+                att_parts.append("Removed:\n" + "\n".join(removed))
+            if added:
+                att_parts.append("Added:\n" + "\n".join(added))
+            if att_parts:
+                joined = "\n".join(att_parts)
+                if len(joined) > EMBED_FIELD_LIMIT:
+                    overflow = True
+                sections.append(f"Attachments:\n{joined}")
+    else:  # message_delete
+        body = content.get("content")
+        body_str = str(body) if body else "(empty)"
+        if body and len(str(body)) > EMBED_FIELD_LIMIT:
+            overflow = True
+        sections.append(f"Content:\n{body_str}")
+
+        attachments = content.get("attachments")
+        if isinstance(attachments, list) and attachments:
+            joined = "\n".join(str(u) for u in attachments)
+            if len(joined) > EMBED_FIELD_LIMIT:
+                overflow = True
+            sections.append(f"Attachments:\n{joined}")
+
+    if not overflow:
+        return None
+
+    msg_id = details.get("message_id")
+    filename = f"message-{msg_id}.txt" if msg_id is not None else "message-content.txt"
+    return LogFileAttachment(filename=filename, content="\n\n".join(sections) + "\n")
+
+
 def _user_ref(user_id: int | None, fallback: str = "Unknown") -> str:
     return f"<@{user_id}>" if user_id is not None else fallback
 
@@ -506,6 +589,7 @@ def build_server_event_embed_spec(
     else:
         lines.append(f"Event `{event_type}` recorded.")
 
+    attachment = build_channel_mode_content_attachment(content_mode, event_type, content, details)
     description = truncate_text("\n".join(lines), EMBED_DESCRIPTION_LIMIT)
     return LogEmbedSpec(
         title=title,
@@ -513,6 +597,7 @@ def build_server_event_embed_spec(
         fields=tuple(fields),
         color_kind=_event_color_kind(event_type),
         footer=f"Category: {cat_spec.label}",
+        attachment=attachment,
     )
 
 

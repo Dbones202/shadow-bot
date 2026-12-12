@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 import logging
 import time
 import uuid
@@ -136,16 +137,22 @@ class AuditLogService:
         return channel if isinstance(channel, discord.abc.Messageable) else None
 
     async def _send_embed(self, channel_id: int, spec: LogEmbedSpec) -> bool:
-        """Send an embed to ``channel_id`` without raising into callers."""
+        """Send an embed (and optional full-content attachment) without raising into callers."""
         channel = await self._resolve_channel(channel_id)
         if channel is None:
             LOGGER.warning("Audit log channel %s is unreachable or not messageable", channel_id)
             return False
-        try:
-            await channel.send(
-                embed=embed_from_spec(spec),
-                allowed_mentions=discord.AllowedMentions.none(),
+        send_kwargs: dict[str, Any] = {
+            "embed": embed_from_spec(spec),
+            "allowed_mentions": discord.AllowedMentions.none(),
+        }
+        if spec.attachment is not None:
+            send_kwargs["file"] = discord.File(
+                io.BytesIO(spec.attachment.content.encode("utf-8")),
+                filename=spec.attachment.filename,
             )
+        try:
+            await channel.send(**send_kwargs)
             return True
         except discord.HTTPException as exc:
             LOGGER.warning("Failed to send audit log embed to channel %s: %s", channel_id, exc)

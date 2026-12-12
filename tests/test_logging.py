@@ -682,3 +682,92 @@ async def test_outbox_marks_posted_after_three_failures() -> None:
         assert await service.flush_outbox_batch() == 1  # attempt 3 -> gives up & marks posted
         mark_mock.assert_awaited_once()
         assert mark_mock.await_args.args[1] == [event_id]
+
+
+def test_channel_mode_long_content_attaches_full_utf8_text_file() -> None:
+    short_spec = build_server_event_embed_spec(
+        category=LogCategory.MESSAGES,
+        event_type="message_delete",
+        actor_user_id=None,
+        subject_user_id=42,
+        channel_id=10,
+        details={"message_id": 999},
+        content={"content": "short message"},
+        content_mode=MessageContentMode.CHANNEL,
+    )
+    assert short_spec.attachment is None
+
+    long_before = "A" * 1200 + " — café"
+    long_after = "B" * 1500 + " — naïve"
+    edit_spec = build_server_event_embed_spec(
+        category=LogCategory.MESSAGES,
+        event_type="message_edit",
+        actor_user_id=42,
+        subject_user_id=42,
+        channel_id=10,
+        details={"message_id": 12345},
+        content={"before": long_before, "after": long_after},
+        content_mode=MessageContentMode.CHANNEL,
+    )
+    assert edit_spec.attachment is not None
+    assert edit_spec.attachment.filename == "message-12345.txt"
+    assert long_before in edit_spec.attachment.content
+    assert long_after in edit_spec.attachment.content
+    assert "Before:" in edit_spec.attachment.content
+    assert "After:" in edit_spec.attachment.content
+    for _, val, _ in edit_spec.fields:
+        assert len(val) <= 1024
+
+    delete_spec = build_server_event_embed_spec(
+        category=LogCategory.MESSAGES,
+        event_type="message_delete",
+        actor_user_id=None,
+        subject_user_id=42,
+        channel_id=10,
+        details={"message_id": 54321},
+        content={"content": long_before},
+        content_mode=MessageContentMode.CHANNEL,
+    )
+    assert delete_spec.attachment is not None
+    assert delete_spec.attachment.filename == "message-54321.txt"
+    assert long_before in delete_spec.attachment.content
+
+    db_spec = build_server_event_embed_spec(
+        category=LogCategory.MESSAGES,
+        event_type="message_delete",
+        actor_user_id=None,
+        subject_user_id=42,
+        channel_id=10,
+        details={"message_id": 54321},
+        content={"content": long_before},
+        content_mode=MessageContentMode.DATABASE,
+    )
+    assert db_spec.attachment is None
+
+
+@pytest.mark.asyncio
+async def test_service_send_embed_attaches_discord_file_for_long_channel_content() -> None:
+    bot = _make_bot()
+    service = AuditLogService(bot)  # type: ignore[arg-type]
+    channel = MagicMock(spec=discord.TextChannel)
+    channel.send = AsyncMock()
+    bot.get_channel = MagicMock(return_value=channel)
+
+    long_text = "X" * 1300 + " 🚀"
+    spec = build_server_event_embed_spec(
+        category=LogCategory.MESSAGES,
+        event_type="message_delete",
+        actor_user_id=None,
+        subject_user_id=42,
+        channel_id=10,
+        details={"message_id": 777},
+        content={"content": long_text},
+        content_mode=MessageContentMode.CHANNEL,
+    )
+    assert await service._send_embed(555, spec) is True
+    channel.send.assert_awaited_once()
+    sent_file = channel.send.await_args.kwargs.get("file")
+    assert isinstance(sent_file, discord.File)
+    assert sent_file.filename == "message-777.txt"
+    payload_text = sent_file.fp.read().decode("utf-8")
+    assert long_text in payload_text
