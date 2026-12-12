@@ -10,6 +10,7 @@ from typing import Any
 from sqlalchemy import (
     BigInteger,
     Interval,
+    and_,
     case,
     cast,
     delete,
@@ -417,7 +418,16 @@ async def search_unified_audit(
         subject_acct = aliased(EconomyAccount)
         raw_meta_actor = AuditEvent.details["actor_user_id"].astext
         meta_actor = case(
-            (raw_meta_actor.op("~")(r"^[0-9]+$"), cast(raw_meta_actor, BigInteger)),
+            (
+                and_(
+                    raw_meta_actor.op("~")(r"^[0-9]{1,19}$"),
+                    or_(
+                        func.length(raw_meta_actor) < 19,
+                        raw_meta_actor <= "9223372036854775807",
+                    ),
+                ),
+                cast(raw_meta_actor, BigInteger),
+            ),
             else_=cast(null(), BigInteger),
         )
         resolved_actor = func.coalesce(AuditEvent.actor_user_id, actor_acct.user_id, meta_actor)

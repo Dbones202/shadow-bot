@@ -451,7 +451,7 @@ async def test_cache_fill_cannot_restore_settings_invalidated_during_read() -> N
         return latest
 
     read = AsyncMock(side_effect=read_settings)
-    with patch("shadow_bot.services.audit_log.logging_db.get_log_settings", read):
+    with patch("shadow_bot.services.audit_log.logging_db.get_or_create_log_settings", read):
         task = asyncio.create_task(service.get_settings(guild_id))
         await started.wait()
         # Mode switch to `channel` commits mid-read and bumps generation.
@@ -462,7 +462,7 @@ async def test_cache_fill_cannot_restore_settings_invalidated_during_read() -> N
     assert first_result.message_content_mode is MessageContentMode.CHANNEL
     assert read.await_count == 2
     # Subsequent call hits the refreshed cache without another DB read.
-    with patch("shadow_bot.services.audit_log.logging_db.get_log_settings", read):
+    with patch("shadow_bot.services.audit_log.logging_db.get_or_create_log_settings", read):
         cached_result = await service.get_settings(guild_id)
     assert cached_result.message_content_mode is MessageContentMode.CHANNEL
     assert read.await_count == 2
@@ -1528,3 +1528,130 @@ async def test_record_server_event_recovers_from_fk_violation_and_guild_remove_c
     await cog.on_guild_remove(guild)  # type: ignore[arg-type]
     assert 100 not in service._ensured_guilds
     assert 100 not in service._cache
+
+
+@pytest.mark.asyncio
+async def test_attachment_signed_url_refresh_ignored_and_description_edit_logged() -> None:
+    bot = _make_bot(enable_message_content_intent=True)
+    guild = SimpleNamespace(id=100)
+    bot.get_guild = MagicMock(return_value=guild)
+    cog = LoggingCog(bot)  # type: ignore[arg-type]
+
+    cached = SimpleNamespace(
+        author=SimpleNamespace(id=42, bot=False),
+        content="caption",
+        attachments=[
+            SimpleNamespace(
+                id=55501,
+                filename="photo.png",
+                description="old alt",
+                url="https://cdn.example/photo.png?ex=111&hm=aaa",
+            )
+        ],
+    )
+    record_mock = AsyncMock()
+    with (
+        patch.object(cog.service, "is_configured_log_channel", AsyncMock(return_value=False)),
+        patch.object(cog.service, "record_server_event", record_mock),
+    ):
+        # 1) Signed-URL refresh only (same id, filename, description) -> NOT a change.
+        await cog.on_raw_message_edit(
+            SimpleNamespace(
+                guild_id=100,
+                channel_id=200,
+                message_id=300,
+                cached_message=cached,
+                data={
+                    "content": "caption",
+                    "attachments": [
+                        {
+                            "id": "55501",
+                            "filename": "photo.png",
+                            "description": "old alt",
+                            "url": "https://cdn.example/photo.png?ex=222&hm=bbb",
+                        }
+                    ],
+                },
+            )  # type: ignore[arg-type]
+        )
+        assert record_mock.await_count == 0
+
+        # 2) Description-only edit -> IS a change.
+        await cog.on_raw_message_edit(
+            SimpleNamespace(
+                guild_id=100,
+                channel_id=200,
+                message_id=300,
+                cached_message=cached,
+                data={
+                    "content": "caption",
+                    "attachments": [
+                        {
+                            "id": "55501",
+                            "filename": "photo.png",
+                            "description": "new alt",
+                            "url": "https://cdn.example/photo.png?ex=222&hm=bbb",
+                        }
+                    ],
+                },
+            )  # type: ignore[arg-type]
+        )
+        assert record_mock.await_count == 1
+        content = record_mock.await_args.kwargs["content"]
+        assert "old alt" in content["attachments_before"][0]
+        assert "new alt" in content["attachments_after"][0]
+
+
+@pytest.mark.asyncio
+async def test_search_unified_audit_guards_metadata_actor_against_bigint_overflow() -> None:
+    from sqlalchemy.dialects import postgresql
+
+    from shadow_bot.db import logging as logging_db
+
+    captured: list[object] = []
+
+    class _ZeroCount:
+        def scalar_one(self) -> int:
+            return 0
+
+    async def _fake_execute(stmt: object) -> _ZeroCount:
+        captured.append(stmt)
+        return _ZeroCount()
+
+    fake_session = SimpleNamespace(execute=AsyncMock(side_effect=_fake_execute))
+    await logging_db.search_unified_audit(
+        fake_session,  # type: ignore[arg-type]
+        100,
+        category="bot_actions",
+        actor_user_id=42,
+    )
+    compiled = captured[0].compile(  # type: ignore[union-attr]
+        dialect=postgresql.dialect(), compile_kwargs={"literal_binds": True}
+    )
+    sql_text = str(compiled)
+    assert "^[0-9]{1,19}$" in sql_text
+    assert "9223372036854775807" in sql_text
+
+
+@pytest.mark.asyncio
+async def test_get_settings_cache_miss_gets_or_creates_row_even_for_disabled_event() -> None:
+    bot = _make_bot()
+    service = AuditLogService(bot)  # type: ignore[arg-type]
+    guild = SimpleNamespace(id=100)
+    default_row = SimpleNamespace(
+        enabled_categories=["bot_actions", "members", "moderation"],
+        category_channels={},
+        message_content_mode="database",
+        ignored_channel_ids=[],
+        media_log_channel_id=None,
+    )
+    get_or_create = AsyncMock(return_value=default_row)
+    with patch(
+        "shadow_bot.services.audit_log.logging_db.get_or_create_log_settings", get_or_create
+    ):
+        # VOICE is disabled by default, yet the cache-miss read still creates the settings row.
+        recorded = await service.record_server_event(guild, LogCategory.VOICE, "voice_join")
+
+    assert recorded is False
+    get_or_create.assert_awaited_once()
+    assert 100 in service._ensured_guilds

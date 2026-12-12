@@ -427,6 +427,24 @@ async def test_search_unified_audit_actor_filter_matches_metadata_fallback(sessi
                     details={"actor_user_id": "not-a-number", "amount": 10},
                     created_at=now - timedelta(minutes=4),
                 ),
+                AuditEvent(
+                    guild_id=GUILD,
+                    actor_account_id=None,
+                    actor_user_id=None,
+                    event_type="currency_created",
+                    succeeded=True,
+                    details={"actor_user_id": "9999999999999999999", "amount": 20},
+                    created_at=now - timedelta(minutes=3),
+                ),
+                AuditEvent(
+                    guild_id=GUILD,
+                    actor_account_id=None,
+                    actor_user_id=None,
+                    event_type="currency_created",
+                    succeeded=True,
+                    details={"actor_user_id": "99999999999999999999999", "amount": 30},
+                    created_at=now - timedelta(minutes=2),
+                ),
             ]
         )
 
@@ -437,6 +455,15 @@ async def test_search_unified_audit_actor_filter_matches_metadata_fallback(sessi
         assert total == 1
         assert entries[0].actor_user_id == OWNER
         assert entries[0].details["amount"] == 50
+
+        # Unfiltered search must also succeed without BigInt overflow on oversized values.
+        all_entries, all_total = await logging_db.search_unified_audit(
+            session, GUILD, category="bot_actions", days=7, now_utc=now
+        )
+        assert all_total == 4
+        oversized_entries = [e for e in all_entries if e.details["amount"] in {20, 30}]
+        assert len(oversized_entries) == 2
+        assert all(e.actor_user_id is None for e in oversized_entries)
 
 
 async def test_store_purchase_and_use_create_bot_action_audit_events(sessions) -> None:

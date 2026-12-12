@@ -151,7 +151,11 @@ class AuditLogService:
         )
 
     async def get_settings(self, guild_id: int) -> CachedLogSettings:
-        """Read a guild's logging settings through a short-lived in-memory cache."""
+        """Read a guild's logging settings through a short-lived in-memory cache.
+
+        On cache miss, gets or creates the ``guild_log_settings`` row so the first
+        read or a disabled event also materializes the default configuration row.
+        """
         now = time.monotonic()
         cached = self._cache.get(guild_id)
         if cached is not None and now < cached[0]:
@@ -160,34 +164,21 @@ class AuditLogService:
         snapshot = CachedLogSettings.defaults()
         for _ in range(3):
             generation = self._cache_generation.get(guild_id, 0)
-            async with self.bot.database.sessions() as session:
-                row = await logging_db.get_log_settings(session, guild_id)
+            async with self.bot.database.sessions.begin() as session:
+                row = await logging_db.get_or_create_log_settings(session, guild_id)
 
             snapshot = self._snapshot_from_row(row)
             if self._cache_generation.get(guild_id, 0) == generation:
-                if row is not None:
-                    self._ensured_guilds.add(guild_id)
+                self._ensured_guilds.add(guild_id)
                 self._cache[guild_id] = (time.monotonic() + self._cache_ttl, snapshot)
                 return snapshot
         return snapshot
 
     async def ensure_settings(self, guild_id: int) -> CachedLogSettings:
         """Fetch settings, creating the default ``guild_log_settings`` row on first use."""
-        if guild_id in self._ensured_guilds:
-            return await self.get_settings(guild_id)
-
-        snapshot = CachedLogSettings.defaults()
-        for _ in range(3):
-            generation = self._cache_generation.get(guild_id, 0)
-            async with self.bot.database.sessions.begin() as session:
-                row = await logging_db.get_or_create_log_settings(session, guild_id)
-
-            self._ensured_guilds.add(guild_id)
-            snapshot = self._snapshot_from_row(row)
-            if self._cache_generation.get(guild_id, 0) == generation:
-                self._cache[guild_id] = (time.monotonic() + self._cache_ttl, snapshot)
-                return snapshot
-        return snapshot
+        if guild_id not in self._ensured_guilds:
+            self._cache.pop(guild_id, None)
+        return await self.get_settings(guild_id)
 
     async def is_configured_log_channel(self, guild_id: int, channel_id: int | None) -> bool:
         """Return True if ``channel_id`` is a configured log channel for ``guild_id``."""

@@ -1163,18 +1163,41 @@ class LoggingCog(commands.Cog):
         if not self.bot.settings.enable_message_content_intent or cached is None:
             details["content_unavailable"] = True
         else:
-            before_attachments = [att.url for att in (getattr(cached, "attachments", None) or ())]
+            cached_attachments = list(getattr(cached, "attachments", None) or ())
+            before_att_keys = [
+                (
+                    str(getattr(att, "id", "") or ""),
+                    str(getattr(att, "filename", "") or ""),
+                    str(getattr(att, "description", None) or ""),
+                )
+                for att in cached_attachments
+            ]
+            before_attachments = [
+                (f"{getattr(att, 'url', '') or getattr(att, 'filename', '')} ({att.description})")
+                if getattr(att, "description", None)
+                else str(getattr(att, "url", "") or getattr(att, "filename", ""))
+                for att in cached_attachments
+            ]
             raw_after_attachments = payload.data.get("attachments")
+            after_att_keys: list[tuple[str, str, str]] | None = None
             after_attachments: list[str] | None = None
             if isinstance(raw_after_attachments, list):
-                after_attachments = [
-                    str(att.get("url") or att.get("filename") or "")
-                    for att in raw_after_attachments
-                    if isinstance(att, dict)
+                dict_atts = [att for att in raw_after_attachments if isinstance(att, dict)]
+                after_att_keys = [
+                    (
+                        str(att.get("id") or ""),
+                        str(att.get("filename") or ""),
+                        str(att.get("description") or ""),
+                    )
+                    for att in dict_atts
                 ]
-            attachments_changed = (
-                after_attachments is not None and before_attachments != after_attachments
-            )
+                after_attachments = [
+                    f"{att.get('url') or att.get('filename') or ''} ({att['description']})"
+                    if att.get("description")
+                    else str(att.get("url") or att.get("filename") or "")
+                    for att in dict_atts
+                ]
+            attachments_changed = after_att_keys is not None and before_att_keys != after_att_keys
 
             if after_text is not None and cached.content == after_text and not attachments_changed:
                 # Ignore embed-only unfurl updates where neither text nor attachments changed.
