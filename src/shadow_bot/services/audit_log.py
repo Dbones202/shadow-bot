@@ -1,0 +1,288 @@
+"""Audit & server-event delivery service: settings cache, channel posting, outbox, and purge."""
+
+from __future__ import annotations
+
+import logging
+import time
+import uuid
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any
+
+import discord
+
+from shadow_bot.db import economy as economy_db
+from shadow_bot.db import logging as logging_db
+from shadow_bot.domain.amounts import CurrencyStyle
+from shadow_bot.domain.history import AuditRow
+from shadow_bot.domain.logging import (
+    DEFAULT_CURRENCY_STYLE,
+    DEFAULT_ENABLED_CATEGORY_VALUES,
+    OUTBOX_BATCH_SIZE,
+    OUTBOX_MAX_ATTEMPTS,
+    PURGE_BATCH_SIZE,
+    SETTINGS_CACHE_TTL_SECONDS,
+    LogCategory,
+    LogEmbedSpec,
+    MessageContentMode,
+    build_bot_action_embed_spec,
+    build_server_event_embed_spec,
+    content_for_storage,
+    is_category_enabled,
+    is_channel_ignored,
+)
+
+if TYPE_CHECKING:
+    from shadow_bot.bot import EconomyBot
+
+LOGGER = logging.getLogger(__name__)
+
+_COLOR_MAP: dict[str, discord.Color] = {
+    "info": discord.Color.blurple(),
+    "success": discord.Color.green(),
+    "warning": discord.Color.orange(),
+    "danger": discord.Color.red(),
+    "muted": discord.Color.light_grey(),
+}
+
+
+@dataclass(frozen=True, slots=True)
+class CachedLogSettings:
+    """Immutable snapshot of a guild's logging settings for fast listener checks."""
+
+    enabled_categories: frozenset[str]
+    category_channels: dict[str, int]
+    message_content_mode: MessageContentMode
+    ignored_channel_ids: frozenset[int]
+    media_log_channel_id: int | None
+
+    @classmethod
+    def defaults(cls) -> CachedLogSettings:
+        return cls(
+            enabled_categories=frozenset(DEFAULT_ENABLED_CATEGORY_VALUES),
+            category_channels={},
+            message_content_mode=MessageContentMode.DATABASE,
+            ignored_channel_ids=frozenset(),
+            media_log_channel_id=None,
+        )
+
+
+def embed_from_spec(spec: LogEmbedSpec) -> discord.Embed:
+    """Convert a pure ``LogEmbedSpec`` into a ``discord.Embed``."""
+    embed = discord.Embed(
+        title=spec.title,
+        description=spec.description,
+        color=_COLOR_MAP.get(spec.color_kind, discord.Color.blurple()),
+    )
+    for name, value, inline in spec.fields:
+        embed.add_field(name=name, value=value, inline=inline)
+    if spec.footer:
+        embed.set_footer(text=spec.footer)
+    return embed
+
+
+class AuditLogService:
+    """Coordinates DB persistence, Discord log-channel delivery, outbox, and retention purge."""
+
+    def __init__(self, bot: EconomyBot, *, cache_ttl: float = SETTINGS_CACHE_TTL_SECONDS) -> None:
+        self.bot = bot
+        self._cache_ttl = cache_ttl
+        self._cache: dict[int, tuple[float, CachedLogSettings]] = {}
+        self._outbox_attempts: dict[uuid.UUID, int] = {}
+
+    def invalidate(self, guild_id: int) -> None:
+        """Drop a guild's cached logging settings after a `/logging` mutation."""
+        self._cache.pop(guild_id, None)
+
+    async def get_settings(self, guild_id: int) -> CachedLogSettings:
+        """Read a guild's logging settings through a short-lived in-memory cache."""
+        now = time.monotonic()
+        cached = self._cache.get(guild_id)
+        if cached is not None and now < cached[0]:
+            return cached[1]
+
+        async with self.bot.database.sessions() as session:
+            row = await logging_db.get_log_settings(session, guild_id)
+
+        if row is None:
+            snapshot = CachedLogSettings.defaults()
+        else:
+            snapshot = CachedLogSettings(
+                enabled_categories=frozenset(row.enabled_categories or ()),
+                category_channels={k: int(v) for k, v in (row.category_channels or {}).items()},
+                message_content_mode=MessageContentMode(row.message_content_mode),
+                ignored_channel_ids=frozenset(int(cid) for cid in (row.ignored_channel_ids or ())),
+                media_log_channel_id=(
+                    int(row.media_log_channel_id) if row.media_log_channel_id is not None else None
+                ),
+            )
+
+        self._cache[guild_id] = (now + self._cache_ttl, snapshot)
+        return snapshot
+
+    async def is_configured_log_channel(self, guild_id: int, channel_id: int | None) -> bool:
+        """Return True if ``channel_id`` is a configured log channel for ``guild_id``."""
+        if channel_id is None:
+            return False
+        settings = await self.get_settings(guild_id)
+        return channel_id in settings.category_channels.values()
+
+    async def _resolve_channel(self, channel_id: int) -> discord.abc.Messageable | None:
+        channel = self.bot.get_channel(channel_id)
+        if channel is None:
+            try:
+                channel = await self.bot.fetch_channel(channel_id)
+            except discord.HTTPException:
+                return None
+        return channel if isinstance(channel, discord.abc.Messageable) else None
+
+    async def _send_embed(self, channel_id: int, spec: LogEmbedSpec) -> bool:
+        """Send an embed to ``channel_id`` without raising into callers."""
+        channel = await self._resolve_channel(channel_id)
+        if channel is None:
+            LOGGER.warning("Audit log channel %s is unreachable or not messageable", channel_id)
+            return False
+        try:
+            await channel.send(
+                embed=embed_from_spec(spec),
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            return True
+        except discord.HTTPException as exc:
+            LOGGER.warning("Failed to send audit log embed to channel %s: %s", channel_id, exc)
+            return False
+
+    async def record_server_event(
+        self,
+        guild: discord.Guild,
+        category: LogCategory | str,
+        event_type: str,
+        *,
+        actor_id: int | None = None,
+        subject_id: int | None = None,
+        channel_id: int | None = None,
+        details: dict[str, Any] | None = None,
+        content: dict[str, Any] | None = None,
+    ) -> bool:
+        """Persist a server event (if enabled & not ignored) and post it to its log channel."""
+        cat = category if isinstance(category, LogCategory) else LogCategory(category)
+        settings = await self.get_settings(guild.id)
+
+        if not is_category_enabled(cat, settings.enabled_categories):
+            return False
+        if is_channel_ignored(channel_id, settings.ignored_channel_ids):
+            return False
+
+        event_details = dict(details or {})
+        stored_content = content_for_storage(settings.message_content_mode, content)
+
+        async with self.bot.database.sessions.begin() as session:
+            await logging_db.insert_server_log_event(
+                session,
+                guild.id,
+                category=cat,
+                event_type=event_type,
+                actor_user_id=actor_id,
+                subject_user_id=subject_id,
+                channel_id=channel_id,
+                details=event_details,
+                content=stored_content,
+            )
+
+        target_channel_id = settings.category_channels.get(cat.value)
+        if target_channel_id is not None:
+            spec = build_server_event_embed_spec(
+                category=cat,
+                event_type=event_type,
+                actor_user_id=actor_id,
+                subject_user_id=subject_id,
+                channel_id=channel_id,
+                details=event_details,
+                content=content,
+                content_mode=settings.message_content_mode,
+            )
+            await self._send_embed(target_channel_id, spec)
+
+        return True
+
+    async def flush_outbox_batch(self, *, batch_size: int = OUTBOX_BATCH_SIZE) -> int:
+        """Deliver one batch of unposted ``audit_events`` rows to configured guild log channels."""
+        async with self.bot.database.sessions.begin() as session:
+            claimed = await logging_db.claim_unposted_audit_events(session, limit=batch_size)
+            if not claimed:
+                return 0
+
+            styles: dict[int, CurrencyStyle] = {}
+            mark_posted_ids: list[uuid.UUID] = []
+
+            for event, actor_uid, subject_uid in claimed:
+                settings = await self.get_settings(event.guild_id)
+                channel_id = (
+                    settings.category_channels.get(LogCategory.BOT_ACTIONS.value)
+                    if is_category_enabled(LogCategory.BOT_ACTIONS, settings.enabled_categories)
+                    else None
+                )
+                if channel_id is None:
+                    mark_posted_ids.append(event.id)
+                    self._outbox_attempts.pop(event.id, None)
+                    continue
+
+                style = styles.get(event.guild_id)
+                if style is None:
+                    guild_settings = await economy_db.get_settings(session, event.guild_id)
+                    style = (
+                        CurrencyStyle.from_settings(guild_settings)
+                        if guild_settings is not None
+                        else DEFAULT_CURRENCY_STYLE
+                    )
+                    styles[event.guild_id] = style
+
+                row = AuditRow(
+                    event_type=event.event_type,
+                    succeeded=event.succeeded,
+                    details=dict(event.details or {}),
+                    created_at=event.created_at,
+                    actor_user_id=actor_uid,
+                    subject_user_id=subject_uid,
+                )
+                spec = build_bot_action_embed_spec(row, style)
+                sent = await self._send_embed(channel_id, spec)
+                if sent:
+                    mark_posted_ids.append(event.id)
+                    self._outbox_attempts.pop(event.id, None)
+                else:
+                    attempts = self._outbox_attempts.get(event.id, 0) + 1
+                    self._outbox_attempts[event.id] = attempts
+                    if attempts >= OUTBOX_MAX_ATTEMPTS:
+                        LOGGER.warning(
+                            "Giving up on audit event %s for guild %s after %s failed attempts",
+                            event.id,
+                            event.guild_id,
+                            attempts,
+                        )
+                        mark_posted_ids.append(event.id)
+                        self._outbox_attempts.pop(event.id, None)
+
+            if mark_posted_ids:
+                await logging_db.mark_audit_events_posted(session, mark_posted_ids)
+            return len(mark_posted_ids)
+
+    async def run_retention_purge(self, *, batch_size: int = PURGE_BATCH_SIZE) -> tuple[int, int]:
+        """Purge expired server_log_events (15d) and audit_events (365d) in bounded batches."""
+        total_server = 0
+        total_audit = 0
+        while True:
+            async with self.bot.database.sessions.begin() as session:
+                del_server, del_audit = await logging_db.purge_expired_logs(
+                    session, batch_size=batch_size
+                )
+            total_server += del_server
+            total_audit += del_audit
+            if del_server < batch_size and del_audit < batch_size:
+                break
+        if total_server or total_audit:
+            LOGGER.info(
+                "Retention purge deleted %s server_log_events and %s audit_events",
+                total_server,
+                total_audit,
+            )
+        return total_server, total_audit
