@@ -1,0 +1,503 @@
+"""Unit tests for audit & server-event logging domain, service, cog, and permissions."""
+
+from __future__ import annotations
+
+import uuid
+from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import discord
+import pytest
+
+from shadow_bot.cogs.logging_cog import AuditSearchPagerView, LoggingCog
+from shadow_bot.cogs.permissions import CAPABILITY_CHOICES, PermissionsCog
+from shadow_bot.domain.authority import Authority
+from shadow_bot.domain.history import AuditRow, PageWindow, format_audit_line
+from shadow_bot.domain.logging import (
+    AUDIT_EVENT_RETENTION_DAYS,
+    BOT_MESSAGE_MAX_CHARS,
+    CATEGORY_REGISTRY,
+    DEFAULT_CURRENCY_STYLE,
+    DEFAULT_ENABLED_CATEGORIES,
+    EMBED_DESCRIPTION_LIMIT,
+    EMBED_FIELD_LIMIT,
+    SEARCH_MESSAGE_PREVIEW_CHARS,
+    SERVER_LOG_RETENTION_DAYS,
+    LogCategory,
+    MessageContentMode,
+    UnifiedAuditEntry,
+    abbreviate_bot_message_content,
+    abbreviate_bot_text,
+    build_bot_action_embed_spec,
+    build_server_event_embed_spec,
+    content_for_storage,
+    format_unified_audit_line,
+    is_category_enabled,
+    is_channel_ignored,
+    render_message_content_fields,
+    retention_cutoffs,
+    truncate_text,
+)
+from shadow_bot.domain.permissions import (
+    CAPABILITY_LABELS,
+    DENIED_GRANT,
+    LIMITED_CAPABILITIES,
+    UNLIMITED_GRANT,
+    Capability,
+)
+from shadow_bot.services.audit_log import AuditLogService, CachedLogSettings
+
+NOW = datetime(2026, 12, 11, 18, 0, tzinfo=UTC)
+
+
+# --- Pure domain tests (D1–D4, retention, truncation, formatting) ------------
+
+
+def test_category_registry_defaults_match_d1() -> None:
+    expected = frozenset({LogCategory.BOT_ACTIONS, LogCategory.MEMBERS, LogCategory.MODERATION})
+    assert expected == DEFAULT_ENABLED_CATEGORIES
+    assert CATEGORY_REGISTRY[LogCategory.BOT_ACTIONS].storage_always_on is True
+    for off_cat in (LogCategory.MESSAGES, LogCategory.SERVER, LogCategory.VOICE):
+        assert CATEGORY_REGISTRY[off_cat].default_enabled is False
+        assert off_cat not in DEFAULT_ENABLED_CATEGORIES
+
+
+def test_is_category_enabled_and_ignored_channel_filtering() -> None:
+    enabled = ["bot_actions", "members"]
+    assert is_category_enabled(LogCategory.BOT_ACTIONS, enabled) is True
+    assert is_category_enabled(LogCategory.MESSAGES, enabled) is False
+
+    ignored = [100, 200]
+    assert is_channel_ignored(100, ignored) is True
+    assert is_channel_ignored(300, ignored) is False
+    assert is_channel_ignored(None, ignored) is False
+
+
+def test_bot_message_abbreviation_truncates_and_counts_attachments_d4() -> None:
+    short = "hello bot"
+    assert abbreviate_bot_text(short) == short
+
+    long_text = "x" * (BOT_MESSAGE_MAX_CHARS + 50)
+    abbr = abbreviate_bot_text(long_text)
+    assert abbr is not None
+    assert abbr == ("x" * BOT_MESSAGE_MAX_CHARS) + "…"
+    assert len(abbr) == BOT_MESSAGE_MAX_CHARS + 1
+
+    payload = {
+        "content": long_text,
+        "attachments": ["https://cdn.example/1.png", "https://cdn.example/2.png"],
+    }
+    abbreviated = abbreviate_bot_message_content(payload)
+    assert abbreviated is not None
+    assert abbreviated["content"] == ("x" * BOT_MESSAGE_MAX_CHARS) + "…"
+    assert "attachments" not in abbreviated
+    assert abbreviated["attachment_count"] == 2
+    assert abbreviated["abbreviated"] is True
+
+
+def test_content_mode_storage_and_rendering_d2() -> None:
+    raw = {"before": "old text", "after": "new text"}
+    assert content_for_storage(MessageContentMode.DATABASE, raw) == raw
+    assert content_for_storage(MessageContentMode.CHANNEL, raw) is None
+
+    db_fields = render_message_content_fields(MessageContentMode.DATABASE, "message_edit", raw, {})
+    assert db_fields == [("Content", "Content stored — see `/audit search`.")]
+
+    ch_fields = render_message_content_fields(MessageContentMode.CHANNEL, "message_edit", raw, {})
+    assert ch_fields == [("Before", "old text"), ("After", "new text")]
+
+    unavail_fields = render_message_content_fields(
+        MessageContentMode.CHANNEL, "message_delete", None, {"content_unavailable": True}
+    )
+    assert len(unavail_fields) == 1
+    assert "unavailable" in unavail_fields[0][1].lower()
+
+
+def test_embed_truncation_respects_discord_limits() -> None:
+    huge = "A" * 5000
+    assert len(truncate_text(huge, EMBED_DESCRIPTION_LIMIT)) == EMBED_DESCRIPTION_LIMIT
+    assert truncate_text(huge, EMBED_DESCRIPTION_LIMIT).endswith("…")
+    assert len(truncate_text(huge, EMBED_FIELD_LIMIT)) == EMBED_FIELD_LIMIT
+    assert truncate_text(huge, EMBED_FIELD_LIMIT).endswith("…")
+
+    spec = build_server_event_embed_spec(
+        category=LogCategory.MESSAGES,
+        event_type="message_delete",
+        actor_user_id=None,
+        subject_user_id=42,
+        channel_id=99,
+        details={"message_id": 123},
+        content={"content": huge},
+        content_mode=MessageContentMode.CHANNEL,
+    )
+    assert len(spec.description) <= EMBED_DESCRIPTION_LIMIT
+    assert len(spec.fields) == 1
+    assert len(spec.fields[0][1]) == EMBED_FIELD_LIMIT
+    assert spec.fields[0][1].endswith("…")
+
+    bot_spec = build_bot_action_embed_spec(
+        AuditRow(
+            event_type="media_issue_reported",
+            succeeded=True,
+            details={"title": "Movie", "issue": huge},
+            created_at=NOW,
+            actor_user_id=7,
+        )
+    )
+    assert len(bot_spec.description) <= EMBED_DESCRIPTION_LIMIT
+
+
+def test_retention_cutoff_arithmetic_d3() -> None:
+    server_cutoff, audit_cutoff = retention_cutoffs(NOW)
+    assert server_cutoff == NOW - timedelta(days=SERVER_LOG_RETENTION_DAYS)
+    assert audit_cutoff == NOW - timedelta(days=AUDIT_EVENT_RETENTION_DAYS)
+    assert (NOW - server_cutoff).days == 15
+    assert (NOW - audit_cutoff).days == 365
+
+    # Naive UTC input is normalized to UTC.
+    naive = datetime(2026, 12, 11, 18, 0)
+    s2, a2 = retention_cutoffs(naive)
+    assert s2 == server_cutoff
+    assert a2 == audit_cutoff
+
+
+def test_unified_audit_line_formatting_and_database_content_preview() -> None:
+    long_msg = "m" * (SEARCH_MESSAGE_PREVIEW_CHARS + 50)
+    entry = UnifiedAuditEntry(
+        source="server_event",
+        category="messages",
+        event_type="message_delete",
+        created_at=NOW,
+        subject_user_id=42,
+        channel_id=99,
+        details={"is_bot": False},
+        content={"content": long_msg},
+    )
+    db_line = format_unified_audit_line(entry, content_mode=MessageContentMode.DATABASE)
+    assert "<t:" in db_line
+    assert "…" in db_line
+    assert "m" * (SEARCH_MESSAGE_PREVIEW_CHARS - 1) in db_line
+
+    ch_line = format_unified_audit_line(entry, content_mode=MessageContentMode.CHANNEL)
+    assert "mmmm" not in ch_line
+
+    bot_row = AuditRow(
+        event_type="logging_config_changed",
+        succeeded=True,
+        details={"setting": "message_content_mode", "old": "database", "new": "channel"},
+        created_at=NOW,
+        actor_user_id=10,
+    )
+    formatted = format_audit_line(bot_row, DEFAULT_CURRENCY_STYLE)
+    assert "Logging config changed" in formatted
+    assert "database" in formatted and "channel" in formatted
+
+
+# --- Capability & PermissionsCog tests ---------------------------------------
+
+
+def _make_bot(*, enable_members_intent: bool = True, enable_message_content_intent: bool = True):
+    class _SessionCM:
+        async def __aenter__(self):
+            return MagicMock()
+
+        async def __aexit__(self, *exc):
+            return False
+
+    class _Sessions:
+        def __call__(self):
+            return _SessionCM()
+
+        def begin(self):
+            return _SessionCM()
+
+    return SimpleNamespace(
+        settings=SimpleNamespace(
+            bot_owner_ids=frozenset({999}),
+            enable_members_intent=enable_members_intent,
+            enable_message_content_intent=enable_message_content_intent,
+            media_log_channel_id=None,
+        ),
+        database=SimpleNamespace(sessions=_Sessions()),
+        get_channel=MagicMock(return_value=None),
+        fetch_channel=AsyncMock(return_value=None),
+        user=SimpleNamespace(id=55555),
+    )
+
+
+def test_manage_logging_capability_registered_and_not_limited() -> None:
+    assert Capability.MANAGE_LOGGING == "manage_logging"
+    assert CAPABILITY_LABELS[Capability.MANAGE_LOGGING] == "Manage logging"
+    assert Capability.MANAGE_LOGGING not in LIMITED_CAPABILITIES
+    assert any(c.value == "manage_logging" for c in CAPABILITY_CHOICES)
+
+
+@pytest.mark.asyncio
+async def test_permissions_grant_rejects_numeric_limits_for_manage_logging() -> None:
+    bot = _make_bot()
+    cog = PermissionsCog(bot)  # type: ignore[arg-type]
+    interaction = SimpleNamespace(
+        guild_id=100,
+        guild=SimpleNamespace(owner_id=1),
+        user=SimpleNamespace(id=1, roles=[]),
+        response=SimpleNamespace(send_message=AsyncMock()),
+    )
+    role = SimpleNamespace(id=50, mention="<@&50>", is_default=lambda: False)
+    choice = SimpleNamespace(name="Manage logging", value="manage_logging")
+
+    with (
+        patch(
+            "shadow_bot.cogs.permissions.economy.get_settings",
+            AsyncMock(return_value=SimpleNamespace(guild_id=100)),
+        ),
+        patch(
+            "shadow_bot.cogs.permissions.permissions_db.grant_capability",
+            AsyncMock(),
+        ) as grant_mock,
+    ):
+        await cog.grant.callback(cog, interaction, role, choice, per_action_limit="500")
+
+    grant_mock.assert_not_awaited()
+    msg = interaction.response.send_message.await_args.args[0]
+    assert "does not use numeric limits" in msg
+
+
+@pytest.mark.asyncio
+async def test_permissions_grant_accepts_manage_logging_without_limits() -> None:
+    bot = _make_bot()
+    cog = PermissionsCog(bot)  # type: ignore[arg-type]
+    interaction = SimpleNamespace(
+        guild_id=100,
+        guild=SimpleNamespace(owner_id=1),
+        user=SimpleNamespace(id=1, roles=[]),
+        response=SimpleNamespace(send_message=AsyncMock()),
+    )
+    role = SimpleNamespace(id=50, mention="<@&50>", is_default=lambda: False)
+    choice = SimpleNamespace(name="Manage logging", value="manage_logging")
+
+    with (
+        patch(
+            "shadow_bot.cogs.permissions.economy.get_settings",
+            AsyncMock(return_value=SimpleNamespace(guild_id=100)),
+        ),
+        patch(
+            "shadow_bot.cogs.permissions.permissions_db.grant_capability",
+            AsyncMock(),
+        ) as grant_mock,
+    ):
+        await cog.grant.callback(cog, interaction, role, choice)
+
+    grant_mock.assert_awaited_once()
+    assert grant_mock.await_args.kwargs["capability"] is Capability.MANAGE_LOGGING
+
+
+# --- LoggingCog & AuditLogService tests --------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_logging_commands_refuse_non_owner_without_manage_logging() -> None:
+    bot = _make_bot()
+    cog = LoggingCog(bot)  # type: ignore[arg-type]
+    interaction = SimpleNamespace(
+        guild_id=100,
+        guild=SimpleNamespace(owner_id=1),
+        user=SimpleNamespace(id=42, roles=[]),
+        response=SimpleNamespace(send_message=AsyncMock()),
+    )
+
+    with patch(
+        "shadow_bot.cogs.logging_cog.resolve_capability",
+        AsyncMock(return_value=(Authority.NONE, DENIED_GRANT)),
+    ):
+        await cog.status.callback(cog, interaction)
+
+    assert "Manage logging" in interaction.response.send_message.await_args.args[0]
+    assert interaction.response.send_message.await_args.kwargs["ephemeral"] is True
+
+
+@pytest.mark.asyncio
+async def test_logging_disable_bot_actions_explains_db_storage_stays_on() -> None:
+    bot = _make_bot()
+    cog = LoggingCog(bot)  # type: ignore[arg-type]
+    interaction = SimpleNamespace(
+        guild_id=100,
+        guild=SimpleNamespace(owner_id=1),
+        user=SimpleNamespace(id=1, roles=[]),
+        response=SimpleNamespace(send_message=AsyncMock()),
+    )
+
+    with (
+        patch(
+            "shadow_bot.cogs.logging_cog.resolve_capability",
+            AsyncMock(return_value=(Authority.GUILD_OWNER, UNLIMITED_GRANT)),
+        ),
+        patch(
+            "shadow_bot.cogs.logging_cog.logging_db.set_category_enabled",
+            AsyncMock(return_value=(SimpleNamespace(), True)),
+        ),
+        patch(
+            "shadow_bot.cogs.logging_cog.logging_db.record_bot_audit_event",
+            AsyncMock(),
+        ) as audit_mock,
+    ):
+        await cog.disable.callback(cog, interaction, "bot_actions")
+
+    audit_mock.assert_awaited_once()
+    reply = interaction.response.send_message.await_args.args[0]
+    assert "cannot be disabled for database storage" in reply
+
+
+@pytest.mark.asyncio
+async def test_logging_status_warns_when_members_intent_disabled() -> None:
+    bot = _make_bot(enable_members_intent=False, enable_message_content_intent=False)
+    cog = LoggingCog(bot)  # type: ignore[arg-type]
+    interaction = SimpleNamespace(
+        guild_id=100,
+        guild=SimpleNamespace(owner_id=1),
+        user=SimpleNamespace(id=1, roles=[]),
+        response=SimpleNamespace(send_message=AsyncMock()),
+    )
+
+    with (
+        patch(
+            "shadow_bot.cogs.logging_cog.resolve_capability",
+            AsyncMock(return_value=(Authority.GUILD_OWNER, UNLIMITED_GRANT)),
+        ),
+        patch.object(
+            cog.service, "get_settings", AsyncMock(return_value=CachedLogSettings.defaults())
+        ),
+    ):
+        await cog.status.callback(cog, interaction)
+
+    embed = interaction.response.send_message.await_args.kwargs["embed"]
+    field_text = " ".join(f.value for f in embed.fields)
+    assert "ENABLE_MEMBERS_INTENT" in field_text
+    assert "15 days" in (embed.footer.text or "")
+    assert "365 days" in (embed.footer.text or "")
+
+
+@pytest.mark.asyncio
+async def test_audit_search_pager_rechecks_capability_and_invoker() -> None:
+    bot = _make_bot()
+    cog = LoggingCog(bot)  # type: ignore[arg-type]
+    view = AuditSearchPagerView(
+        cog,
+        viewer_id=10,
+        guild_id=100,
+        category=None,
+        subject_id=None,
+        actor_id=None,
+        event_type=None,
+        days=7,
+        window=PageWindow(page=1, total_pages=2, total_items=15, offset=0, limit=10),
+    )
+
+    other_ix = SimpleNamespace(
+        user=SimpleNamespace(id=99),
+        response=SimpleNamespace(send_message=AsyncMock()),
+    )
+    assert await view.interaction_check(other_ix) is False
+
+    revoked_ix = SimpleNamespace(
+        user=SimpleNamespace(id=10),
+        response=SimpleNamespace(send_message=AsyncMock()),
+    )
+    with patch(
+        "shadow_bot.cogs.logging_cog.resolve_capability",
+        AsyncMock(return_value=(Authority.NONE, DENIED_GRANT)),
+    ):
+        assert await view.interaction_check(revoked_ix) is False
+
+
+@pytest.mark.asyncio
+async def test_service_record_server_event_respects_enabled_ignored_and_send_errors() -> None:
+    bot = _make_bot()
+    service = AuditLogService(bot)  # type: ignore[arg-type]
+    guild = SimpleNamespace(id=100)
+
+    settings = CachedLogSettings(
+        enabled_categories=frozenset({"members", "messages"}),
+        category_channels={"members": 555},
+        message_content_mode=MessageContentMode.CHANNEL,
+        ignored_channel_ids=frozenset({888}),
+        media_log_channel_id=None,
+    )
+
+    bad_channel = MagicMock(spec=discord.TextChannel)
+    bad_channel.send = AsyncMock(
+        side_effect=discord.HTTPException(SimpleNamespace(status=403, reason="Forbidden"), "no")
+    )
+    bot.get_channel = MagicMock(return_value=bad_channel)
+
+    with (
+        patch.object(service, "get_settings", AsyncMock(return_value=settings)),
+        patch(
+            "shadow_bot.services.audit_log.logging_db.insert_server_log_event",
+            AsyncMock(),
+        ) as insert_mock,
+    ):
+        # Disabled category skipped.
+        assert await service.record_server_event(guild, LogCategory.VOICE, "voice_join") is False
+        # Ignored channel skipped.
+        assert (
+            await service.record_server_event(
+                guild, LogCategory.MESSAGES, "message_delete", channel_id=888
+            )
+            is False
+        )
+        assert insert_mock.await_count == 0
+
+        # Enabled category persists even if channel send raises HTTPException.
+        assert (
+            await service.record_server_event(
+                guild, LogCategory.MEMBERS, "member_join", subject_id=42
+            )
+            is True
+        )
+        assert insert_mock.await_count == 1
+        assert bad_channel.send.await_count == 1
+        allowed = bad_channel.send.await_args.kwargs["allowed_mentions"]
+        assert allowed.to_dict() == discord.AllowedMentions.none().to_dict()
+
+
+@pytest.mark.asyncio
+async def test_outbox_marks_posted_after_three_failures() -> None:
+    bot = _make_bot()
+    service = AuditLogService(bot)  # type: ignore[arg-type]
+    event_id = uuid.uuid4()
+    fake_event = SimpleNamespace(
+        id=event_id,
+        guild_id=100,
+        event_type="logging_config_changed",
+        succeeded=True,
+        details={"setting": "mode", "old": "a", "new": "b"},
+        created_at=NOW,
+    )
+    settings = CachedLogSettings(
+        enabled_categories=frozenset({"bot_actions"}),
+        category_channels={"bot_actions": 555},
+        message_content_mode=MessageContentMode.DATABASE,
+        ignored_channel_ids=frozenset(),
+        media_log_channel_id=None,
+    )
+
+    mark_mock = AsyncMock(return_value=1)
+    with (
+        patch.object(service, "get_settings", AsyncMock(return_value=settings)),
+        patch.object(service, "_send_embed", AsyncMock(return_value=False)),
+        patch(
+            "shadow_bot.services.audit_log.economy_db.get_settings",
+            AsyncMock(return_value=None),
+        ),
+        patch(
+            "shadow_bot.services.audit_log.logging_db.claim_unposted_audit_events",
+            AsyncMock(return_value=[(fake_event, 1, None)]),
+        ),
+        patch("shadow_bot.services.audit_log.logging_db.mark_audit_events_posted", mark_mock),
+    ):
+        assert await service.flush_outbox_batch() == 0  # attempt 1
+        assert await service.flush_outbox_batch() == 0  # attempt 2
+        assert await service.flush_outbox_batch() == 1  # attempt 3 -> gives up & marks posted
+        mark_mock.assert_awaited_once()
+        assert mark_mock.await_args.args[1] == [event_id]

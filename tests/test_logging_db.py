@@ -1,0 +1,311 @@
+"""Integration tests for audit & server-event logging against PostgreSQL.
+
+Skipped unless TEST_DATABASE_URL is set — see test_economy_db.py's docstring.
+"""
+
+from __future__ import annotations
+
+import os
+from datetime import UTC, datetime, timedelta
+
+import pytest
+import pytest_asyncio
+from sqlalchemy import select, text
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+from shadow_bot.db import economy
+from shadow_bot.db import logging as logging_db
+from shadow_bot.db.member_cleanup import delete_member_economy
+from shadow_bot.db.models import AuditEvent, GuildSettings, ServerLogEvent
+from shadow_bot.domain.logging import (
+    DEFAULT_ENABLED_CATEGORY_VALUES,
+    LogCategory,
+    MessageContentMode,
+    content_for_storage,
+)
+
+TEST_URL = os.getenv("TEST_DATABASE_URL")
+
+pytestmark = [
+    pytest.mark.skipif(not TEST_URL, reason="TEST_DATABASE_URL is not set"),
+    pytest.mark.asyncio,
+]
+
+GUILD = 888_000_000_000_000_001
+OTHER_GUILD = 888_000_000_000_000_002
+OWNER = 100_000_000_000_000_001
+ALICE = 200_000_000_000_000_002
+BOB = 300_000_000_000_000_003
+
+
+@pytest_asyncio.fixture
+async def sessions():
+    engine = create_async_engine(TEST_URL, pool_size=10, max_overflow=10)
+    maker = async_sessionmaker(engine, expire_on_commit=False)
+
+    async with maker.begin() as session:
+        await session.execute(text("TRUNCATE guild_settings CASCADE"))
+        session.add_all(
+            [
+                GuildSettings(guild_id=GUILD, economy_enabled=True),
+                GuildSettings(guild_id=OTHER_GUILD, economy_enabled=True),
+            ]
+        )
+
+    yield maker
+    await engine.dispose()
+
+
+async def test_settings_row_created_with_defaults(sessions) -> None:
+    async with sessions.begin() as session:
+        settings = await logging_db.get_or_create_log_settings(session, GUILD)
+
+    assert set(settings.enabled_categories) == set(DEFAULT_ENABLED_CATEGORY_VALUES)
+    assert settings.category_channels == {}
+    assert settings.message_content_mode == MessageContentMode.DATABASE.value
+    assert settings.ignored_channel_ids == []
+    assert settings.media_log_channel_id is None
+
+
+async def test_server_event_stores_content_only_in_database_mode(sessions) -> None:
+    payload = {"content": "secret deleted text", "attachments": ["https://cdn.example/a.png"]}
+
+    async with sessions.begin() as session:
+        db_row = await logging_db.insert_server_log_event(
+            session,
+            GUILD,
+            category=LogCategory.MESSAGES,
+            event_type="message_delete",
+            subject_user_id=ALICE,
+            channel_id=12345,
+            details={"message_id": 1},
+            content=content_for_storage(MessageContentMode.DATABASE, payload),
+        )
+        ch_row = await logging_db.insert_server_log_event(
+            session,
+            GUILD,
+            category=LogCategory.MESSAGES,
+            event_type="message_delete",
+            subject_user_id=ALICE,
+            channel_id=12345,
+            details={"message_id": 2},
+            content=content_for_storage(MessageContentMode.CHANNEL, payload),
+        )
+
+    async with sessions() as session:
+        fetched_db = await session.get(ServerLogEvent, db_row.id)
+        fetched_ch = await session.get(ServerLogEvent, ch_row.id)
+        assert fetched_db is not None and fetched_db.content == payload
+        assert fetched_ch is not None and fetched_ch.content is None
+
+
+async def test_outbox_selects_unposted_oldest_first_and_marks_posted(sessions) -> None:
+    async with sessions.begin() as session:
+        e1 = await logging_db.record_bot_audit_event(
+            session,
+            GUILD,
+            event_type="media_requested",
+            actor_user_id=ALICE,
+            details={"title": "A"},
+        )
+        e2 = await logging_db.record_bot_audit_event(
+            session, GUILD, event_type="media_requested", actor_user_id=BOB, details={"title": "B"}
+        )
+
+    async with sessions.begin() as session:
+        claimed = await logging_db.claim_unposted_audit_events(session, limit=25)
+        assert [ev.id for ev, _, _ in claimed] == [e1.id, e2.id]
+        assert [actor for _, actor, _ in claimed] == [ALICE, BOB]
+        marked = await logging_db.mark_audit_events_posted(session, [ev.id for ev, _, _ in claimed])
+        assert marked == 2
+
+    async with sessions.begin() as session:
+        again = await logging_db.claim_unposted_audit_events(session, limit=25)
+        assert again == []
+
+
+async def test_purge_deletes_only_rows_past_retention_cutoffs(sessions) -> None:
+    now = datetime(2026, 12, 11, 12, 0, tzinfo=UTC)
+    old_server = now - timedelta(days=16)
+    fresh_server = now - timedelta(days=14)
+    old_audit = now - timedelta(days=366)
+    fresh_audit = now - timedelta(days=364)
+
+    async with sessions.begin() as session:
+        s_old = ServerLogEvent(
+            guild_id=GUILD,
+            category="members",
+            event_type="member_join",
+            subject_user_id=ALICE,
+            details={},
+            created_at=old_server,
+        )
+        s_fresh = ServerLogEvent(
+            guild_id=GUILD,
+            category="members",
+            event_type="member_join",
+            subject_user_id=BOB,
+            details={},
+            created_at=fresh_server,
+        )
+        a_old = AuditEvent(
+            guild_id=GUILD,
+            event_type="media_requested",
+            succeeded=True,
+            details={},
+            created_at=old_audit,
+        )
+        a_fresh = AuditEvent(
+            guild_id=GUILD,
+            event_type="media_requested",
+            succeeded=True,
+            details={},
+            created_at=fresh_audit,
+        )
+        session.add_all([s_old, s_fresh, a_old, a_fresh])
+
+    async with sessions.begin() as session:
+        del_server, del_audit = await logging_db.purge_expired_logs(session, now_utc=now)
+        assert del_server == 1
+        assert del_audit == 1
+
+    async with sessions() as session:
+        remaining_server = (await session.execute(select(ServerLogEvent))).scalars().all()
+        remaining_audit = (await session.execute(select(AuditEvent))).scalars().all()
+        assert [r.subject_user_id for r in remaining_server] == [BOB]
+        assert len(remaining_audit) == 1
+        assert remaining_audit[0].created_at == fresh_audit
+
+
+async def test_member_leave_anonymizes_audit_events_but_keeps_server_log_events(sessions) -> None:
+    async with sessions.begin() as session:
+        await economy.grant_currency(
+            session, GUILD, actor_id=OWNER, target_id=ALICE, amount=100, destination="cash"
+        )
+        ev_actor = await logging_db.record_bot_audit_event(
+            session,
+            GUILD,
+            event_type="media_requested",
+            actor_user_id=ALICE,
+            subject_user_id=BOB,
+            details={"title": "Dune"},
+        )
+        ev_other_guild = await logging_db.record_bot_audit_event(
+            session,
+            OTHER_GUILD,
+            event_type="media_requested",
+            actor_user_id=ALICE,
+            details={"title": "Dune"},
+        )
+        srv_ev = await logging_db.insert_server_log_event(
+            session,
+            GUILD,
+            category=LogCategory.MEMBERS,
+            event_type="member_leave",
+            subject_user_id=ALICE,
+            details={"username": "alice"},
+        )
+
+    async with sessions.begin() as session:
+        await delete_member_economy(session, GUILD, ALICE)
+
+    async with sessions() as session:
+        refreshed_actor = await session.get(AuditEvent, ev_actor.id)
+        refreshed_other = await session.get(AuditEvent, ev_other_guild.id)
+        refreshed_srv = await session.get(ServerLogEvent, srv_ev.id)
+
+        assert refreshed_actor is not None
+        assert refreshed_actor.actor_user_id is None
+        assert refreshed_actor.subject_user_id == BOB
+
+        assert refreshed_other is not None
+        assert refreshed_other.actor_user_id == ALICE
+
+        assert refreshed_srv is not None
+        assert refreshed_srv.subject_user_id == ALICE
+
+
+async def test_unified_audit_search_merges_tables_newest_first_with_filters(sessions) -> None:
+    now = datetime(2026, 12, 11, 18, 0, tzinfo=UTC)
+
+    async with sessions.begin() as session:
+        session.add_all(
+            [
+                AuditEvent(
+                    guild_id=GUILD,
+                    actor_user_id=OWNER,
+                    subject_user_id=ALICE,
+                    event_type="media_requested",
+                    succeeded=True,
+                    details={"title": "Arrival"},
+                    created_at=now - timedelta(hours=3),
+                ),
+                ServerLogEvent(
+                    guild_id=GUILD,
+                    category="moderation",
+                    event_type="member_kick",
+                    actor_user_id=OWNER,
+                    subject_user_id=ALICE,
+                    details={"reason": "spam"},
+                    created_at=now - timedelta(hours=2),
+                ),
+                ServerLogEvent(
+                    guild_id=GUILD,
+                    category="messages",
+                    event_type="message_delete",
+                    actor_user_id=None,
+                    subject_user_id=BOB,
+                    channel_id=777,
+                    details={"message_id": 1},
+                    content={"content": "oops"},
+                    created_at=now - timedelta(hours=1),
+                ),
+                ServerLogEvent(
+                    guild_id=GUILD,
+                    category="members",
+                    event_type="member_join",
+                    subject_user_id=ALICE,
+                    details={},
+                    created_at=now - timedelta(days=10),
+                ),
+            ]
+        )
+
+    async with sessions() as session:
+        # Default 7-day window merges both tables newest first and excludes 10-day-old row.
+        entries, total = await logging_db.search_unified_audit(session, GUILD, days=7, now_utc=now)
+        assert total == 3
+        assert [e.event_type for e in entries] == [
+            "message_delete",
+            "member_kick",
+            "media_requested",
+        ]
+        assert entries[0].source == "server_event"
+        assert entries[0].content == {"content": "oops"}
+        assert entries[2].source == "bot_action"
+
+        # Filter by member (subject_user_id) across both tables.
+        alice_rows, alice_total = await logging_db.search_unified_audit(
+            session, GUILD, subject_user_id=ALICE, days=7, now_utc=now
+        )
+        assert alice_total == 2
+        assert [e.event_type for e in alice_rows] == ["member_kick", "media_requested"]
+
+        # Filter by category = bot_actions.
+        bot_rows, bot_total = await logging_db.search_unified_audit(
+            session, GUILD, category="bot_actions", days=7, now_utc=now
+        )
+        assert bot_total == 1
+        assert bot_rows[0].event_type == "media_requested"
+
+        # Filter by actor + event_type.
+        kick_rows, kick_total = await logging_db.search_unified_audit(
+            session,
+            GUILD,
+            actor_user_id=OWNER,
+            event_type="member_kick",
+            days=7,
+            now_utc=now,
+        )
+        assert kick_total == 1
+        assert kick_rows[0].subject_user_id == ALICE
