@@ -7,17 +7,18 @@ from __future__ import annotations
 
 import asyncio
 import os
+import uuid
 from datetime import UTC, datetime, timedelta
 
 import pytest
 import pytest_asyncio
-from sqlalchemy import select, text
+from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from shadow_bot.db import tickets as tickets_db
 from shadow_bot.db.member_cleanup import delete_member_economy
-from shadow_bot.db.models import GuildSettings, Ticket
-from shadow_bot.domain.tickets import TicketStatus
+from shadow_bot.db.models import AuditEvent, GuildSettings, Ticket, TicketSettings
+from shadow_bot.domain.tickets import TicketCloseKind, TicketStatus
 
 TEST_URL = os.getenv("TEST_DATABASE_URL")
 
@@ -200,7 +201,7 @@ async def test_purge_and_member_leave_anonymization_of_closed_tickets(sessions) 
     assert t_recent.id in remaining_ids
 
 
-async def test_closing_claim_lease_and_transcript_url_persistence(sessions) -> None:
+async def test_closing_fencing_fresh_claim_and_audit_idempotency(sessions) -> None:
     async with sessions.begin() as session:
         ttype = await tickets_db.create_ticket_type(
             session,
@@ -214,56 +215,202 @@ async def test_closing_claim_lease_and_transcript_url_persistence(sessions) -> N
             session, guild_id=GUILD, type_id=ttype.id, channel_id=5001, opener_user_id=ALICE
         )
         closing = await tickets_db.transition_open_to_closing(
-            session, ticket.id, closed_by_user_id=MOD, close_reason="done", lease_seconds=120
+            session,
+            ticket.id,
+            closed_by_user_id=MOD,
+            close_reason="done",
+            close_kind=TicketCloseKind.MANUAL.value,
+            lease_seconds=120,
         )
         assert closing is not None
+        assert closing.close_claim_token is not None
         assert closing.close_claimed_until is not None
+        assert closing.overwrites_dirty is True
+        token1 = closing.close_claim_token
+        wrong_token = uuid.uuid4()
 
     # A second worker cannot claim while the lease is live.
     async with sessions.begin() as session:
         assert await tickets_db.claim_closing_ticket(session, ticket.id) is None
 
-    # Renewing with the exact lease succeeds; wrong lease fails.
+    # Wrong token updates 0 rows across every fenced operation.
     async with sessions.begin() as session:
+        assert await tickets_db.renew_closing_ticket_claim(session, ticket.id, wrong_token) is None
         assert (
-            await tickets_db.renew_closing_ticket_claim(
-                session, ticket.id, closing.close_claimed_until - timedelta(seconds=10)
+            await tickets_db.append_transcript_message_id(session, ticket.id, wrong_token, 8001)
+            is False
+        )
+        assert (
+            await tickets_db.clear_transcript_message_ids(session, ticket.id, wrong_token) is False
+        )
+        assert (
+            await tickets_db.mark_transcript_complete(
+                session, ticket.id, wrong_token, "https://discord.com/channels/1/2/3"
             )
-            is None
+            is False
         )
-        renewed = await tickets_db.renew_closing_ticket_claim(
-            session, ticket.id, closing.close_claimed_until
+        assert (
+            await tickets_db.record_close_audit_once(
+                session,
+                ticket.id,
+                wrong_token,
+                guild_id=GUILD,
+                event_type="ticket_closed",
+                actor_user_id=MOD,
+                subject_user_id=ALICE,
+                details={"ticket_id": str(ticket.id)},
+            )
+            is False
         )
-        assert renewed is not None
+        assert await tickets_db.revert_closing_to_open(session, ticket.id, wrong_token) is None
+        assert (
+            await tickets_db.mark_ticket_closed(session, ticket.id, claim_token=wrong_token) is None
+        )
 
-    # Persisting transcript_message_url prevents revert_closing_to_open and only_if_open close.
+    # Correct token renews, appends partial id, clears it, then completes transcript & audits once.
     url = "https://discord.com/channels/777/8001/9001"
     async with sessions.begin() as session:
+        renewed = await tickets_db.renew_closing_ticket_claim(session, ticket.id, token1)
+        assert renewed is not None and renewed.close_claim_token == token1
         assert (
-            await tickets_db.set_ticket_transcript_url(
-                session, ticket.id, url, claimed_until=renewed
+            await tickets_db.append_transcript_message_id(session, ticket.id, token1, 8001) is True
+        )
+        assert await tickets_db.clear_transcript_message_ids(session, ticket.id, token1) is True
+        assert (
+            await tickets_db.mark_transcript_complete(
+                session, ticket.id, token1, url, last_message_id=9001
             )
             is True
         )
-        assert await tickets_db.revert_closing_to_open(session, ticket.id) is False
+        # Once transcript_complete is True, revert_closing_to_open and only_if_open close fail.
+        assert await tickets_db.revert_closing_to_open(session, ticket.id, token1) is None
         assert (
             await tickets_db.mark_ticket_closed(
                 session, ticket.id, close_reason="channel deleted manually", only_if_open=True
             )
             is None
         )
+        # Audit is idempotent: first call writes 1 event, second call returns False.
+        assert (
+            await tickets_db.record_close_audit_once(
+                session,
+                ticket.id,
+                token1,
+                guild_id=GUILD,
+                event_type="ticket_closed",
+                actor_user_id=MOD,
+                subject_user_id=ALICE,
+                details={"ticket_id": str(ticket.id), "transcript_url": url},
+            )
+            is True
+        )
+        assert (
+            await tickets_db.record_close_audit_once(
+                session,
+                ticket.id,
+                token1,
+                guild_id=GUILD,
+                event_type="ticket_closed",
+                actor_user_id=MOD,
+                subject_user_id=ALICE,
+                details={"ticket_id": str(ticket.id), "transcript_url": url},
+            )
+            is False
+        )
 
-    # Releasing the claim lets another worker claim and finalize closed.
+    # Verify exactly 1 audit event was written.
+    async with sessions() as session:
+        audit_count = (
+            await session.execute(
+                select(func.count(AuditEvent.id)).where(
+                    AuditEvent.guild_id == GUILD,
+                    AuditEvent.event_type == "ticket_closed",
+                )
+            )
+        ).scalar_one()
+        assert int(audit_count) == 1
+
+    # Releasing the claim lets another worker claim and receive the FULL FRESH ROW.
     async with sessions.begin() as session:
-        assert await tickets_db.release_closing_ticket_claim(session, ticket.id, renewed) is True
+        assert await tickets_db.release_closing_ticket_claim(session, ticket.id, token1) is True
     async with sessions.begin() as session:
         reclaimed = await tickets_db.claim_closing_ticket(session, ticket.id)
         assert reclaimed is not None
-        closed = await tickets_db.mark_ticket_closed(session, ticket.id)
+        assert reclaimed.close_claim_token is not None
+        assert reclaimed.close_claim_token != token1
+        assert reclaimed.transcript_complete is True
+        assert reclaimed.transcript_message_url == url
+        assert reclaimed.transcript_message_ids == [9001]
+        assert reclaimed.close_audited_at is not None
+
+        # Old token cannot finalize; new token finalizes to closed.
+        assert await tickets_db.mark_ticket_closed(session, ticket.id, claim_token=token1) is None
+        closed = await tickets_db.mark_ticket_closed(
+            session, ticket.id, claim_token=reclaimed.close_claim_token
+        )
         assert closed is not None
         assert closed.status == TicketStatus.CLOSED.value
         assert closed.transcript_message_url == url
+        assert closed.close_claim_token is None
         assert closed.close_claimed_until is None
+        assert closed.overwrites_dirty is False
+
+
+async def test_dirty_flag_conditional_clear_and_member_refused_while_closing(sessions) -> None:
+    async with sessions.begin() as session:
+        await tickets_db.set_setup_transcript_channel(session, GUILD, 8888)
+        ttype = await tickets_db.create_ticket_type(
+            session,
+            GUILD,
+            key="dirty",
+            label="Dirty",
+            manage_role_ids=[MANAGE_ROLE],
+            enabled=True,
+        )
+        ticket = await tickets_db.allocate_and_create_ticket(
+            session, guild_id=GUILD, type_id=ttype.id, channel_id=5099, opener_user_id=ALICE
+        )
+
+    # Adding a member marks overwrites_dirty=True and bumps overwrites_version to 1.
+    async with sessions.begin() as session:
+        row, changed = await tickets_db.add_ticket_member(session, ticket.id, BOB)
+        assert row is not None and changed is True
+        assert row.overwrites_dirty is True
+        v1 = row.overwrites_version
+
+    # A concurrent manage-role change bumps overwrites_version to 2.
+    async with sessions.begin() as session:
+        await tickets_db.update_type_roles(
+            session, GUILD, "dirty", target="manage", action="add", role_id=MANAGE_ROLE + 1
+        )
+
+    # Conditional clear with stale v1 must NOT clear overwrites_dirty.
+    async with sessions.begin() as session:
+        assert await tickets_db.clear_ticket_overwrites_dirty(session, ticket.id, v1) is False
+        fresh = await tickets_db.get_ticket(session, ticket.id)
+        assert fresh is not None and fresh.overwrites_dirty is True
+        v2 = fresh.overwrites_version
+        assert v2 > v1
+        assert await tickets_db.clear_ticket_overwrites_dirty(session, ticket.id, v2) is True
+
+    # Transcript dirty flag conditional clear behaves the same way.
+    async with sessions.begin() as session:
+        assert await tickets_db.mark_transcript_overwrites_dirty(session, GUILD) is True
+        s1 = await session.get(TicketSettings, GUILD)
+        assert s1 is not None and s1.transcript_overwrites_dirty is True
+        tv1 = s1.transcript_overwrites_version
+        assert await tickets_db.mark_transcript_overwrites_dirty(session, GUILD) is True
+        assert await tickets_db.clear_transcript_overwrites_dirty(session, GUILD, tv1) is False
+        assert await tickets_db.clear_transcript_overwrites_dirty(session, GUILD, tv1 + 1) is True
+
+    # Transitioning to closing causes add_ticket_member to refuse.
+    async with sessions.begin() as session:
+        closing = await tickets_db.transition_open_to_closing(
+            session, ticket.id, closed_by_user_id=MOD, close_reason="closing now"
+        )
+        assert closing is not None
+        row, changed = await tickets_db.add_ticket_member(session, ticket.id, MOD)
+        assert row is None and changed is False
 
 
 async def test_conditional_inactivity_updates_respect_last_activity_cutoff(sessions) -> None:

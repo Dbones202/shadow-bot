@@ -484,8 +484,15 @@ def _make_ticket_obj(
         closed_at=None,
         closed_by_user_id=None,
         close_reason=None,
+        close_kind=None,
         transcript_message_url=None,
+        transcript_message_ids=[],
+        transcript_complete=False,
+        close_audited_at=None,
+        close_claim_token=None,
         close_claimed_until=None,
+        overwrites_dirty=False,
+        overwrites_version=0,
     )
 
 
@@ -519,6 +526,7 @@ def _make_settings_obj(
     *,
     transcript_channel_id: int | None = 8001,
     inactivity_close_hours: int | None = None,
+    transcripts_enabled: bool = True,
 ) -> SimpleNamespace:
     return SimpleNamespace(
         guild_id=100,
@@ -526,11 +534,15 @@ def _make_settings_obj(
         opener_can_close=True,
         require_close_reason=False,
         inactivity_close_hours=inactivity_close_hours,
-        transcripts_enabled=True,
+        transcripts_enabled=transcripts_enabled,
         transcript_channel_id=transcript_channel_id,
         setup_transcript_channel_id=None,
         dm_transcript_to_opener=False,
         welcome_message=None,
+        panel_channel_id=None,
+        panel_message_ids=[],
+        transcript_overwrites_dirty=False,
+        transcript_overwrites_version=0,
     )
 
 
@@ -545,6 +557,8 @@ async def test_failed_transcript_keeps_channel_and_reopens_ticket() -> None:
 
     ticket_channel = MagicMock(spec=discord.TextChannel)
     ticket_channel.id = ticket.channel_id
+    ticket_channel.overwrites = {}
+    ticket_channel.set_permissions = AsyncMock()
     ticket_channel.delete = AsyncMock()
 
     async def _empty_history(*args, **kwargs):
@@ -562,10 +576,25 @@ async def test_failed_transcript_keeps_channel_and_reopens_ticket() -> None:
     guild.id = 100
     guild.name = "Crimson Kaos"
     guild.owner_id = 1
+    guild.default_role = MagicMock(spec=discord.Role, id=100)
+    guild.me = MagicMock(spec=discord.Member, id=999)
+    guild.get_role.return_value = MagicMock(spec=discord.Role, id=20)
+    guild.get_member.return_value = MagicMock(spec=discord.Member, id=10)
     guild.get_channel.side_effect = lambda cid: (
         ticket_channel if cid == ticket.channel_id else transcript_channel
     )
 
+    claim_token = uuid.uuid4()
+
+    async def _transition(_session, tid, **kwargs):
+        ticket.status = TicketStatus.CLOSING.value
+        ticket.close_claim_token = claim_token
+        ticket.close_kind = kwargs.get("close_kind", "manual")
+        ticket.overwrites_dirty = True
+        ticket.overwrites_version += 1
+        return ticket
+
+    revert_mock = AsyncMock(return_value=ticket)
     with (
         patch("shadow_bot.services.tickets.tickets_db.get_ticket", AsyncMock(return_value=ticket)),
         patch(
@@ -575,13 +604,16 @@ async def test_failed_transcript_keeps_channel_and_reopens_ticket() -> None:
             "shadow_bot.services.tickets.tickets_db.get_ticket_settings",
             AsyncMock(return_value=settings),
         ),
+        patch("shadow_bot.services.tickets.tickets_db.transition_open_to_closing", _transition),
         patch(
-            "shadow_bot.services.tickets.tickets_db.transition_open_to_closing",
+            "shadow_bot.services.tickets.tickets_db.renew_closing_ticket_claim",
             AsyncMock(return_value=ticket),
         ),
         patch(
-            "shadow_bot.services.tickets.tickets_db.revert_closing_to_open", AsyncMock()
-        ) as revert_mock,
+            "shadow_bot.services.tickets.tickets_db.clear_ticket_overwrites_dirty",
+            AsyncMock(return_value=True),
+        ),
+        patch("shadow_bot.services.tickets.tickets_db.revert_closing_to_open", revert_mock),
     ):
         res = await service.close_ticket(
             guild,
@@ -594,6 +626,7 @@ async def test_failed_transcript_keeps_channel_and_reopens_ticket() -> None:
     assert res.ok is False
     assert "kept open" in res.message.lower()
     revert_mock.assert_awaited_once()
+    assert revert_mock.call_args.args[2] == claim_token
     ticket_channel.delete.assert_not_awaited()
 
 
@@ -608,6 +641,8 @@ async def test_recovery_resumes_closing_ticket() -> None:
 
     ticket_channel = MagicMock(spec=discord.TextChannel)
     ticket_channel.id = ticket.channel_id
+    ticket_channel.overwrites = {}
+    ticket_channel.set_permissions = AsyncMock()
     ticket_channel.delete = AsyncMock()
 
     async def _empty_history(*args, **kwargs):
@@ -619,38 +654,58 @@ async def test_recovery_resumes_closing_ticket() -> None:
     transcript_channel = MagicMock(spec=discord.TextChannel)
     transcript_channel.id = 8001
     transcript_channel.send = AsyncMock(
-        return_value=SimpleNamespace(jump_url="https://discord.com/channels/100/8001/9001")
+        return_value=SimpleNamespace(id=9001, jump_url="https://discord.com/channels/100/8001/9001")
     )
 
     guild = MagicMock(spec=discord.Guild)
     guild.id = 100
     guild.name = "Crimson Kaos"
+    guild.default_role = MagicMock(spec=discord.Role, id=100)
+    guild.me = MagicMock(spec=discord.Member, id=999)
+    guild.get_role.return_value = MagicMock(spec=discord.Role, id=20)
+    guild.get_member.return_value = MagicMock(spec=discord.Member, id=10)
     guild.get_channel.side_effect = lambda cid: (
         ticket_channel if cid == ticket.channel_id else transcript_channel
     )
     bot.get_guild.return_value = guild
 
+    claim_token = uuid.uuid4()
+
+    async def _claim(_session, tid, *, lease_seconds=120):
+        ticket.close_claim_token = claim_token
+        ticket.close_claimed_until = datetime.now(UTC) + timedelta(seconds=lease_seconds)
+        return ticket
+
+    closed_m = AsyncMock(return_value=ticket)
+    audit_m = AsyncMock(return_value=True)
     with (
+        patch(
+            "shadow_bot.services.tickets.tickets_db.list_dirty_transcript_settings",
+            AsyncMock(return_value=[]),
+        ),
         patch(
             "shadow_bot.services.tickets.tickets_db.list_active_tickets_with_types",
             AsyncMock(return_value=[(ticket, ttype, settings)]),
         ),
+        patch("shadow_bot.services.tickets.tickets_db.get_ticket", AsyncMock(return_value=ticket)),
         patch(
-            "shadow_bot.services.tickets.tickets_db.claim_closing_ticket",
-            AsyncMock(return_value=datetime.now(UTC) + timedelta(seconds=120)),
+            "shadow_bot.services.tickets.tickets_db.get_ticket_type", AsyncMock(return_value=ttype)
         ),
+        patch("shadow_bot.services.tickets.tickets_db.claim_closing_ticket", _claim),
         patch(
             "shadow_bot.services.tickets.tickets_db.renew_closing_ticket_claim",
-            AsyncMock(return_value=datetime.now(UTC) + timedelta(seconds=120)),
+            AsyncMock(return_value=ticket),
         ),
         patch(
-            "shadow_bot.services.tickets.tickets_db.set_ticket_transcript_url",
+            "shadow_bot.services.tickets.tickets_db.clear_ticket_overwrites_dirty",
             AsyncMock(return_value=True),
         ),
-        patch("shadow_bot.services.tickets.tickets_db.mark_ticket_closed", AsyncMock()) as closed_m,
         patch(
-            "shadow_bot.services.tickets.logging_db.record_bot_audit_event", AsyncMock()
-        ) as audit_m,
+            "shadow_bot.services.tickets.tickets_db.mark_transcript_complete",
+            AsyncMock(return_value=True),
+        ),
+        patch("shadow_bot.services.tickets.tickets_db.record_close_audit_once", audit_m),
+        patch("shadow_bot.services.tickets.tickets_db.mark_ticket_closed", closed_m),
     ):
         stats = await service.run_recovery_tick()
 
@@ -906,18 +961,26 @@ def closing_ticket_recovery(monkeypatch):
     ticket_type = _make_type_obj(ticket.type_id)
     settings = _make_settings_obj()
     channel = MagicMock(spec=discord.TextChannel, id=ticket.channel_id)
+    channel.overwrites = {}
+    channel.set_permissions = AsyncMock()
     transcript = MagicMock(spec=discord.TextChannel, id=settings.transcript_channel_id)
     transcript_url = "https://discord.com/channels/100/8001/9001"
-    transcript.send.return_value = SimpleNamespace(jump_url=transcript_url)
+    transcript.send.return_value = SimpleNamespace(id=9001, jump_url=transcript_url)
     guild = MagicMock(spec=discord.Guild, id=ticket.guild_id)
     guild.name = "Test guild"
+    guild.default_role = MagicMock(spec=discord.Role, id=100)
+    guild.me = MagicMock(spec=discord.Member, id=999)
+    guild.get_role.side_effect = lambda rid: MagicMock(spec=discord.Role, id=rid)
+    guild.get_member.side_effect = lambda uid: MagicMock(spec=discord.Member, id=uid)
     guild.get_channel.side_effect = {channel.id: channel, transcript.id: transcript}.get
     bot.get_guild.return_value = guild
 
     mark_closed = AsyncMock()
     audit = AsyncMock()
-    set_url = AsyncMock()
+    mark_complete = AsyncMock()
     release_claim = AsyncMock()
+    append_msg = AsyncMock()
+    clear_msgs = AsyncMock()
 
     async def _claim(_session, tid, *, lease_seconds=120):
         now_utc = datetime.now(UTC)
@@ -925,34 +988,95 @@ def closing_ticket_recovery(monkeypatch):
             return None
         if ticket.close_claimed_until is not None and ticket.close_claimed_until > now_utc:
             return None
+        ticket.close_claim_token = uuid.uuid4()
         ticket.close_claimed_until = now_utc + timedelta(seconds=lease_seconds)
-        return ticket.close_claimed_until
+        return ticket
 
-    async def _renew(_session, tid, claimed_until, *, lease_seconds=120):
-        if tid != ticket.id or ticket.close_claimed_until != claimed_until:
+    async def _renew(_session, tid, claim_token, *, lease_seconds=120):
+        if (
+            tid != ticket.id
+            or ticket.status != TicketStatus.CLOSING.value
+            or ticket.close_claim_token != claim_token
+        ):
             return None
         ticket.close_claimed_until = datetime.now(UTC) + timedelta(seconds=lease_seconds)
-        return ticket.close_claimed_until
+        return ticket
 
-    async def _release(_session, tid, claimed_until=None):
-        if tid == ticket.id and (
-            claimed_until is None or ticket.close_claimed_until == claimed_until
-        ):
+    async def _release(_session, tid, claim_token):
+        if tid == ticket.id and ticket.close_claim_token == claim_token:
             ticket.close_claimed_until = None
+            ticket.close_claim_token = None
             await release_claim(tid)
             return True
         return False
 
-    async def _set_url(_session, tid, url, *, claimed_until=None):
-        if tid == ticket.id:
-            ticket.transcript_message_url = url
-            await set_url(tid, url)
-            return True
-        return False
+    async def _append_msg(_session, tid, claim_token, msg_id):
+        if tid != ticket.id or ticket.close_claim_token != claim_token:
+            return False
+        ticket.transcript_message_ids = [*ticket.transcript_message_ids, msg_id]
+        await append_msg(tid, msg_id)
+        return True
 
+    async def _clear_msgs(_session, tid, claim_token):
+        if (
+            tid != ticket.id
+            or ticket.close_claim_token != claim_token
+            or ticket.transcript_complete
+        ):
+            return False
+        ticket.transcript_message_ids = []
+        await clear_msgs(tid)
+        return True
+
+    async def _mark_complete(_session, tid, claim_token, url, *, last_message_id=None):
+        if tid != ticket.id or ticket.close_claim_token != claim_token:
+            return False
+        if last_message_id is not None:
+            ticket.transcript_message_ids = [*ticket.transcript_message_ids, last_message_id]
+        ticket.transcript_complete = True
+        ticket.transcript_message_url = url
+        await mark_complete(tid, url)
+        return True
+
+    async def _record_audit_once(_session, tid, claim_token, **kwargs):
+        if (
+            tid != ticket.id
+            or ticket.close_claim_token != claim_token
+            or ticket.close_audited_at is not None
+        ):
+            return False
+        ticket.close_audited_at = kwargs.get("audited_at") or datetime.now(UTC)
+        await audit(**kwargs)
+        return True
+
+    async def _mark_closed(_session, tid, **kwargs):
+        token = kwargs.get("claim_token")
+        if token is not None and ticket.close_claim_token != token:
+            return None
+        ticket.status = TicketStatus.CLOSED.value
+        ticket.close_claim_token = None
+        ticket.close_claimed_until = None
+        await mark_closed(_session, tid, **kwargs)
+        return ticket
+
+    monkeypatch.setattr(
+        "shadow_bot.services.tickets.tickets_db.list_dirty_transcript_settings",
+        AsyncMock(return_value=[]),
+    )
     monkeypatch.setattr(
         "shadow_bot.services.tickets.tickets_db.list_active_tickets_with_types",
         AsyncMock(return_value=[(ticket, ticket_type, settings)]),
+    )
+    monkeypatch.setattr(
+        "shadow_bot.services.tickets.tickets_db.get_ticket", AsyncMock(return_value=ticket)
+    )
+    monkeypatch.setattr(
+        "shadow_bot.services.tickets.tickets_db.get_ticket_type",
+        AsyncMock(return_value=ticket_type),
+    )
+    monkeypatch.setattr(
+        "shadow_bot.services.tickets.tickets_db.clear_ticket_overwrites_dirty",
+        AsyncMock(return_value=True),
     )
     monkeypatch.setattr("shadow_bot.services.tickets.tickets_db.claim_closing_ticket", _claim)
     monkeypatch.setattr("shadow_bot.services.tickets.tickets_db.renew_closing_ticket_claim", _renew)
@@ -960,21 +1084,33 @@ def closing_ticket_recovery(monkeypatch):
         "shadow_bot.services.tickets.tickets_db.release_closing_ticket_claim", _release
     )
     monkeypatch.setattr(
-        "shadow_bot.services.tickets.tickets_db.set_ticket_transcript_url", _set_url
+        "shadow_bot.services.tickets.tickets_db.append_transcript_message_id", _append_msg
     )
-    monkeypatch.setattr("shadow_bot.services.tickets.tickets_db.mark_ticket_closed", mark_closed)
-    monkeypatch.setattr("shadow_bot.services.tickets.logging_db.record_bot_audit_event", audit)
+    monkeypatch.setattr(
+        "shadow_bot.services.tickets.tickets_db.clear_transcript_message_ids", _clear_msgs
+    )
+    monkeypatch.setattr(
+        "shadow_bot.services.tickets.tickets_db.mark_transcript_complete", _mark_complete
+    )
+    monkeypatch.setattr(
+        "shadow_bot.services.tickets.tickets_db.record_close_audit_once", _record_audit_once
+    )
+    monkeypatch.setattr("shadow_bot.services.tickets.tickets_db.mark_ticket_closed", _mark_closed)
     return SimpleNamespace(
         service=TicketService(bot),
         ticket=ticket,
+        ticket_type=ticket_type,
+        settings=settings,
         guild=guild,
         channel=channel,
         transcript=transcript,
         transcript_url=transcript_url,
         mark_closed=mark_closed,
         audit=audit,
-        set_url=set_url,
+        mark_complete=mark_complete,
         release_claim=release_claim,
+        append_msg=append_msg,
+        clear_msgs=clear_msgs,
     )
 
 
@@ -1093,11 +1229,12 @@ async def test_delete_failure_persists_transcript_url_and_retry_skips_reupload(
     stats1 = await flow.service.run_recovery_tick()
     assert stats1["resumed"] == 0
     assert flow.ticket.transcript_message_url == flow.transcript_url
-    flow.set_url.assert_awaited_once_with(flow.ticket.id, flow.transcript_url)
+    assert flow.ticket.transcript_complete is True
+    flow.mark_complete.assert_awaited_once_with(flow.ticket.id, flow.transcript_url)
     flow.mark_closed.assert_not_awaited()
     flow.release_claim.assert_awaited_once()
 
-    # Tick 2: URL already persisted -> skips upload and audit, deletes channel, marks closed.
+    # Tick 2: transcript_complete already persisted -> skips upload/audit, deletes, marks closed.
     stats2 = await flow.service.run_recovery_tick()
     assert stats2["resumed"] == 1
     flow.transcript.send.assert_awaited_once()
@@ -1123,16 +1260,17 @@ async def test_handle_channel_deleted_does_not_overwrite_closing_or_transcript_u
         assert await service.handle_channel_deleted(closing_ticket.channel_id) is False
         mark_m.assert_not_awaited()
 
-    ticket_with_url = _make_ticket_obj(status=TicketStatus.OPEN.value)
-    ticket_with_url.transcript_message_url = "https://discord.com/channels/100/8001/9001"
+    ticket_with_transcript = _make_ticket_obj(status=TicketStatus.OPEN.value)
+    ticket_with_transcript.transcript_complete = True
+    ticket_with_transcript.transcript_message_url = "https://discord.com/channels/100/8001/9001"
     with (
         patch(
             "shadow_bot.services.tickets.tickets_db.get_ticket_by_channel",
-            AsyncMock(return_value=ticket_with_url),
+            AsyncMock(return_value=ticket_with_transcript),
         ),
         patch("shadow_bot.services.tickets.tickets_db.mark_ticket_closed", AsyncMock()) as mark_m,
     ):
-        assert await service.handle_channel_deleted(ticket_with_url.channel_id) is False
+        assert await service.handle_channel_deleted(ticket_with_transcript.channel_id) is False
         mark_m.assert_not_awaited()
 
 
@@ -1143,21 +1281,49 @@ async def test_close_locks_channel_readonly_and_restores_on_failure() -> None:
 
     ticket = _make_ticket_obj(opener_user_id=10)
     ticket.added_user_ids = [11]
-    ttype = _make_type_obj(ticket.type_id)
+    ttype = _make_type_obj(ticket.type_id, manage_role_ids=[20])
     settings = _make_settings_obj(transcript_channel_id=8001)
 
+    everyone = MagicMock(spec=discord.Role, id=100)
+    bot_member = MagicMock(spec=discord.Member, id=999)
+    mgr_role = MagicMock(spec=discord.Role, id=20)
     opener_member = MagicMock(spec=discord.Member, id=10)
     added_member = MagicMock(spec=discord.Member, id=11)
     prev_overwrite = discord.PermissionOverwrite(
         view_channel=True, send_messages=True, read_message_history=True, attach_files=True
     )
+    everyone_ow = discord.PermissionOverwrite(view_channel=False)
+    bot_ow = discord.PermissionOverwrite(
+        view_channel=True,
+        send_messages=True,
+        read_message_history=True,
+        attach_files=True,
+        embed_links=True,
+        manage_channels=True,
+        manage_messages=True,
+        manage_permissions=True,
+    )
+    mgr_ow = discord.PermissionOverwrite(
+        view_channel=True,
+        send_messages=True,
+        read_message_history=True,
+        attach_files=True,
+        manage_messages=True,
+    )
 
     events: list[str] = []
     ticket_channel = MagicMock(spec=discord.TextChannel)
     ticket_channel.id = ticket.channel_id
-    ticket_channel.overwrites = {opener_member: prev_overwrite, added_member: prev_overwrite}
+    ticket_channel.overwrites = {
+        everyone: everyone_ow,
+        bot_member: bot_ow,
+        mgr_role: mgr_ow,
+        opener_member: prev_overwrite,
+        added_member: prev_overwrite,
+    }
 
     async def _set_perms(target, *, overwrite=None, **kwargs):
+        ticket_channel.overwrites[target] = overwrite
         events.append(f"perm:{target.id}:send={overwrite.send_messages if overwrite else None}")
 
     async def _history(**kwargs):
@@ -1178,11 +1344,31 @@ async def test_close_locks_channel_readonly_and_restores_on_failure() -> None:
     guild.id = 100
     guild.name = "Test"
     guild.owner_id = 1
+    guild.default_role = everyone
+    guild.me = bot_member
+    guild.get_role.side_effect = {20: mgr_role}.get
     guild.get_member.side_effect = {10: opener_member, 11: added_member}.get
     guild.get_channel.side_effect = {
         ticket.channel_id: ticket_channel,
         8001: transcript_channel,
     }.get
+
+    claim_token = uuid.uuid4()
+
+    async def _transition(_session, tid, **kwargs):
+        ticket.status = TicketStatus.CLOSING.value
+        ticket.close_claim_token = claim_token
+        ticket.overwrites_dirty = True
+        ticket.overwrites_version += 1
+        return ticket
+
+    async def _revert(_session, tid, token):
+        assert token == claim_token
+        ticket.status = TicketStatus.OPEN.value
+        ticket.close_claim_token = None
+        ticket.overwrites_dirty = True
+        ticket.overwrites_version += 1
+        return ticket
 
     with (
         patch("shadow_bot.services.tickets.tickets_db.get_ticket", AsyncMock(return_value=ticket)),
@@ -1193,18 +1379,23 @@ async def test_close_locks_channel_readonly_and_restores_on_failure() -> None:
             "shadow_bot.services.tickets.tickets_db.get_ticket_settings",
             AsyncMock(return_value=settings),
         ),
+        patch("shadow_bot.services.tickets.tickets_db.transition_open_to_closing", _transition),
         patch(
-            "shadow_bot.services.tickets.tickets_db.transition_open_to_closing",
+            "shadow_bot.services.tickets.tickets_db.renew_closing_ticket_claim",
             AsyncMock(return_value=ticket),
         ),
-        patch("shadow_bot.services.tickets.tickets_db.revert_closing_to_open", AsyncMock()),
+        patch(
+            "shadow_bot.services.tickets.tickets_db.clear_ticket_overwrites_dirty",
+            AsyncMock(return_value=True),
+        ),
+        patch("shadow_bot.services.tickets.tickets_db.revert_closing_to_open", _revert),
     ):
         res = await service.close_ticket(
             guild, ticket.id, actor_user_id=20, actor_role_ids=[20], reason="done"
         )
 
     assert res.ok is False
-    # Locked read-only BEFORE reading history, then restored after failure.
+    # Locked read-only BEFORE reading history, then restored via reconciler after rollback.
     assert events == [
         "perm:10:send=False",
         "perm:11:send=False",
@@ -1239,7 +1430,9 @@ async def test_multipart_transcript_sends_multiple_messages_without_truncation(
         for f in files:
             all_text_parts.append(f.fp.read().decode("utf-8"))
         idx = len(sent_calls)
-        return SimpleNamespace(jump_url=f"https://discord.com/channels/100/8001/{9000 + idx}")
+        return SimpleNamespace(
+            id=9000 + idx, jump_url=f"https://discord.com/channels/100/8001/{9000 + idx}"
+        )
 
     flow.channel.history = history
     flow.transcript.send.side_effect = _send
@@ -1308,53 +1501,101 @@ async def test_intent_disabled_close_succeeds_and_rules_show_warns(
 
 
 @pytest.mark.asyncio
-async def test_reconcile_manage_roles_updates_open_tickets_and_retries_failures() -> None:
+async def test_reconciler_stale_roles_grant_revoke_departed_member_and_readonly() -> None:
     bot = _make_fake_bot()
     service = TicketService(bot)
 
     ttype = _make_type_obj(uuid.uuid4(), manage_role_ids=[21])
-    t_ok = _make_ticket_obj(channel_id=5010)
-    t_fail = _make_ticket_obj(channel_id=5011)
-    t_ok.type_id = ttype.id
-    t_fail.type_id = ttype.id
+    ticket = _make_ticket_obj(channel_id=5010, opener_user_id=10)
+    ticket.type_id = ttype.id
+    ticket.added_user_ids = [11, 12]  # 12 left the guild!
+    ticket.overwrites_dirty = True
+    ticket.overwrites_version = 3
 
-    ch_ok = MagicMock(spec=discord.TextChannel, id=5010)
-    ch_ok.set_permissions = AsyncMock()
-    ch_fail = MagicMock(spec=discord.TextChannel, id=5011)
-    resp = MagicMock(status=500, reason="Server Error")
-    ch_fail.set_permissions = AsyncMock(
-        side_effect=[discord.HTTPException(resp, "fail"), None, None]
-    )
+    everyone = MagicMock(spec=discord.Role, id=100)
+    bot_member = MagicMock(spec=discord.Member, id=999)
+    role_stale = MagicMock(spec=discord.Role, id=20)
+    role_current = MagicMock(spec=discord.Role, id=21)
+    opener = MagicMock(spec=discord.Member, id=10)
+    added_present = MagicMock(spec=discord.Member, id=11)
 
-    role_old = MagicMock(spec=discord.Role, id=20)
-    role_new = MagicMock(spec=discord.Role, id=21)
+    ch = MagicMock(spec=discord.TextChannel, id=5010)
+    ch.overwrites = {
+        everyone: discord.PermissionOverwrite(view_channel=False),
+        bot_member: discord.PermissionOverwrite(
+            view_channel=True,
+            send_messages=True,
+            read_message_history=True,
+            attach_files=True,
+            embed_links=True,
+            manage_channels=True,
+            manage_messages=True,
+            manage_permissions=True,
+        ),
+        role_stale: discord.PermissionOverwrite(view_channel=True, send_messages=True),
+    }
+
+    applied_calls: list[tuple[object, object]] = []
+
+    async def _set_perms(target, *, overwrite=None, **kwargs):
+        # Discord.py 2.7.1 raises ValueError if discord.Object is passed to set_permissions.
+        if isinstance(target, discord.Object):
+            raise ValueError("Cannot pass discord.Object to set_permissions")
+        applied_calls.append((target, overwrite))
+        if overwrite is None:
+            ch.overwrites.pop(target, None)
+        else:
+            ch.overwrites[target] = overwrite
+
+    ch.set_permissions = AsyncMock(side_effect=_set_perms)
+
     guild = MagicMock(spec=discord.Guild, id=100)
-    guild.get_channel.side_effect = {5010: ch_ok, 5011: ch_fail}.get
-    guild.get_role.side_effect = {20: role_old, 21: role_new}.get
+    guild.default_role = everyone
+    guild.me = bot_member
+    guild.get_channel.side_effect = {5010: ch}.get
+    guild.get_role.side_effect = {20: role_stale, 21: role_current}.get
+    guild.get_member.side_effect = {10: opener, 11: added_present}.get
+    fake_404 = MagicMock(status=404, reason="Not Found")
+    guild.fetch_member = AsyncMock(side_effect=discord.NotFound(fake_404, "Unknown Member"))
     bot.get_guild.return_value = guild
 
-    with patch(
-        "shadow_bot.services.tickets.tickets_db.list_open_tickets_for_type",
-        AsyncMock(return_value=[t_ok, t_fail]),
+    clear_dirty = AsyncMock(return_value=True)
+    with (
+        patch("shadow_bot.services.tickets.tickets_db.get_ticket", AsyncMock(return_value=ticket)),
+        patch(
+            "shadow_bot.services.tickets.tickets_db.get_ticket_type", AsyncMock(return_value=ttype)
+        ),
+        patch("shadow_bot.services.tickets.tickets_db.clear_ticket_overwrites_dirty", clear_dirty),
     ):
-        updated, failed = await service.reconcile_type_manage_roles(
-            guild, ttype.id, removed_role_ids={20}, added_role_ids={21}
-        )
+        ok = await service.reconcile_ticket_overwrites(ticket.id, guild=guild)
 
-    assert (updated, failed) == (1, 1)
-    assert t_fail.id in service._pending_role_reconciles
-    assert ch_ok.set_permissions.await_count == 2
+    assert ok is True
+    clear_dirty.assert_awaited_once()
+    assert clear_dirty.call_args.args[1:] == (ticket.id, 3)
+    # Stale role 20 removed, role 21 added, present members writable, departed 12 skipped.
+    assert role_stale not in ch.overwrites
+    assert role_current in ch.overwrites
+    assert ch.overwrites[opener].send_messages is True
+    assert ch.overwrites[added_present].send_messages is True
+    assert all(not isinstance(t, discord.Object) for t, _ in applied_calls)
 
-    # Next recovery tick retries the failed ticket and clears it from the queue.
-    ch_fail.set_permissions = AsyncMock()
-    with patch(
-        "shadow_bot.services.tickets.tickets_db.list_active_tickets_with_types",
-        AsyncMock(return_value=[(t_fail, ttype, _make_settings_obj())]),
+    # Latest DB state wins: revoking role 21 removes it even after an earlier grant.
+    ttype.manage_role_ids = []
+    ticket.status = TicketStatus.CLOSING.value
+    ticket.overwrites_version = 4
+    with (
+        patch("shadow_bot.services.tickets.tickets_db.get_ticket", AsyncMock(return_value=ticket)),
+        patch(
+            "shadow_bot.services.tickets.tickets_db.get_ticket_type", AsyncMock(return_value=ttype)
+        ),
+        patch("shadow_bot.services.tickets.tickets_db.clear_ticket_overwrites_dirty", clear_dirty),
     ):
-        await service.run_recovery_tick()
+        ok2 = await service.reconcile_ticket_overwrites(ticket.id, guild=guild)
 
-    assert t_fail.id not in service._pending_role_reconciles
-    assert ch_fail.set_permissions.await_count == 2
+    assert ok2 is True
+    assert role_current not in ch.overwrites
+    assert ch.overwrites[opener].send_messages is False
+    assert ch.overwrites[added_present].send_messages is False
 
 
 @pytest.mark.asyncio
@@ -1438,20 +1679,43 @@ async def test_validate_transcript_channel_and_rules_set_rejection() -> None:
 
 
 @pytest.mark.asyncio
-async def test_permissions_grant_and_revoke_sync_setup_transcript_channel() -> None:
+async def test_permissions_revoke_sync_failure_replies_pending_and_recovery_applies() -> None:
     bot = _make_fake_bot()
     bot.tickets = TicketService(bot)
     cog = PermissionsCog(bot)
     cog._authorise = AsyncMock(return_value=(MagicMock(), Authority.GUILD_OWNER))  # type: ignore[method-assign]
 
-    setup_ch = MagicMock(spec=discord.TextChannel, id=8001)
-    setup_ch.set_permissions = AsyncMock()
-    guild = MagicMock(spec=discord.Guild, id=100)
-    guild.get_channel.side_effect = {8001: setup_ch}.get
-
+    everyone = MagicMock(spec=discord.Role, id=100)
+    bot_member = MagicMock(spec=discord.Member, id=999)
+    owner = MagicMock(spec=discord.Member, id=1)
     role = MagicMock(spec=discord.Role, id=555)
     role.is_default.return_value = False
     role.mention = "<@&555>"
+
+    setup_ch = MagicMock(spec=discord.TextChannel, id=8001)
+    setup_ch.overwrites = {
+        everyone: discord.PermissionOverwrite(view_channel=False),
+        bot_member: discord.PermissionOverwrite(
+            view_channel=True,
+            send_messages=True,
+            embed_links=True,
+            attach_files=True,
+            read_message_history=True,
+        ),
+        owner: discord.PermissionOverwrite(view_channel=True, read_message_history=True),
+        role: discord.PermissionOverwrite(view_channel=True, read_message_history=True),
+    }
+
+    fake_503 = MagicMock(status=503, reason="Service Unavailable")
+    setup_ch.set_permissions = AsyncMock(side_effect=discord.HTTPException(fake_503, "busy"))
+
+    guild = MagicMock(spec=discord.Guild, id=100, owner_id=1)
+    guild.default_role = everyone
+    guild.me = bot_member
+    guild.get_channel.side_effect = {8001: setup_ch}.get
+    guild.get_role.side_effect = {555: role}.get
+    guild.get_member.side_effect = {1: owner}.get
+    bot.get_guild.return_value = guild
 
     interaction = MagicMock()
     interaction.guild = guild
@@ -1464,32 +1728,79 @@ async def test_permissions_grant_and_revoke_sync_setup_transcript_channel() -> N
     settings.setup_transcript_channel_id = 8001
     choice = discord.app_commands.Choice(name="Manage tickets", value="manage_tickets")
 
+    async def _mark_dirty(_session, gid):
+        settings.transcript_overwrites_dirty = True
+        settings.transcript_overwrites_version += 1
+        return True
+
+    async def _clear_dirty(_session, gid, version):
+        if settings.transcript_overwrites_version == version:
+            settings.transcript_overwrites_dirty = False
+            return True
+        return False
+
     with (
-        patch("shadow_bot.cogs.permissions.permissions_db.grant_capability", AsyncMock()),
         patch(
             "shadow_bot.cogs.permissions.permissions_db.revoke_capability",
             AsyncMock(return_value=True),
         ),
         patch(
+            "shadow_bot.cogs.permissions.tickets_db.mark_transcript_overwrites_dirty", _mark_dirty
+        ),
+        patch(
             "shadow_bot.services.tickets.tickets_db.get_ticket_settings",
             AsyncMock(return_value=settings),
         ),
+        patch(
+            "shadow_bot.services.tickets.permissions_db.list_grants",
+            AsyncMock(return_value=[]),
+        ),
+        patch(
+            "shadow_bot.services.tickets.tickets_db.clear_transcript_overwrites_dirty",
+            _clear_dirty,
+        ),
     ):
-        await cog.grant.callback(cog, interaction, role=role, capability=choice)
-        setup_ch.set_permissions.assert_awaited_once_with(
-            role,
-            view_channel=True,
-            read_message_history=True,
-            reason="manage_tickets capability granted",
-        )
-        setup_ch.set_permissions.reset_mock()
-
         await cog.revoke.callback(cog, interaction, role=role, capability=choice)
-        setup_ch.set_permissions.assert_awaited_once_with(
-            role,
-            overwrite=None,
-            reason="manage_tickets capability revoked",
-        )
+
+    reply_text = interaction.response.send_message.call_args.args[0]
+    assert "Discord channel sync pending; will retry automatically" in reply_text
+    assert settings.transcript_overwrites_dirty is True
+
+    # Next recovery tick succeeds and removes the revoked role's overwrite.
+    async def _apply_ok(target, *, overwrite=None, **kwargs):
+        if overwrite is None:
+            setup_ch.overwrites.pop(target, None)
+        else:
+            setup_ch.overwrites[target] = overwrite
+
+    setup_ch.set_permissions = AsyncMock(side_effect=_apply_ok)
+    with (
+        patch(
+            "shadow_bot.services.tickets.tickets_db.list_dirty_transcript_settings",
+            AsyncMock(return_value=[settings]),
+        ),
+        patch(
+            "shadow_bot.services.tickets.tickets_db.list_active_tickets_with_types",
+            AsyncMock(return_value=[]),
+        ),
+        patch(
+            "shadow_bot.services.tickets.tickets_db.get_ticket_settings",
+            AsyncMock(return_value=settings),
+        ),
+        patch(
+            "shadow_bot.services.tickets.permissions_db.list_grants",
+            AsyncMock(return_value=[]),
+        ),
+        patch(
+            "shadow_bot.services.tickets.tickets_db.clear_transcript_overwrites_dirty",
+            _clear_dirty,
+        ),
+    ):
+        stats = await bot.tickets.run_recovery_tick()
+
+    assert stats["transcript_reconciled"] == 1
+    assert settings.transcript_overwrites_dirty is False
+    assert role not in setup_ch.overwrites
 
 
 @pytest.mark.asyncio
@@ -1553,7 +1864,7 @@ async def test_activity_throttle_buffers_latest_and_flushes_before_inactivity() 
 
 
 @pytest.mark.asyncio
-async def test_add_remove_member_db_first_reverts_on_discord_failure_and_enforces_cap() -> None:
+async def test_add_member_refused_while_closing_and_enforces_cap_and_uses_reconciler() -> None:
     from shadow_bot.domain.tickets import TicketMemberLimitError
 
     bot = _make_fake_bot()
@@ -1562,16 +1873,24 @@ async def test_add_remove_member_db_first_reverts_on_discord_failure_and_enforce
     ticket = _make_ticket_obj(opener_user_id=10)
     ttype = _make_type_obj(ticket.type_id, manage_role_ids=[20])
     guild = MagicMock(spec=discord.Guild, id=100, owner_id=1)
+    guild.default_role = MagicMock(spec=discord.Role, id=100)
+    guild.me = MagicMock(spec=discord.Member, id=999)
     channel = MagicMock(spec=discord.TextChannel, id=ticket.channel_id)
+    channel.overwrites = {}
     actor = SimpleNamespace(id=20, roles=[SimpleNamespace(id=20)])
     target = SimpleNamespace(id=30, bot=False, mention="<@30>")
 
-    fake_resp = MagicMock(status=403, reason="Forbidden")
-    channel.set_permissions = AsyncMock(side_effect=discord.HTTPException(fake_resp, "denied"))
+    # 1. Refused when ticket is closing.
+    closing_ticket = _make_ticket_obj(opener_user_id=10, status=TicketStatus.CLOSING.value)
+    with patch(
+        "shadow_bot.services.tickets.tickets_db.get_ticket_by_channel",
+        AsyncMock(return_value=closing_ticket),
+    ):
+        closing_res = await service.add_member(guild, channel, actor=actor, target=target)  # type: ignore[arg-type]
+    assert closing_res.ok is False
+    assert "not an open ticket" in closing_res.message.lower()
 
-    add_m = AsyncMock(return_value=(ticket, True))
-    remove_m = AsyncMock(return_value=(ticket, True))
-
+    # 2. Also refused if status transitions to closing before FOR UPDATE lock is acquired.
     with (
         patch(
             "shadow_bot.services.tickets.tickets_db.get_ticket_by_channel",
@@ -1580,16 +1899,42 @@ async def test_add_remove_member_db_first_reverts_on_discord_failure_and_enforce
         patch(
             "shadow_bot.services.tickets.tickets_db.get_ticket_type", AsyncMock(return_value=ttype)
         ),
+        patch(
+            "shadow_bot.services.tickets.tickets_db.add_ticket_member",
+            AsyncMock(return_value=(None, False)),
+        ),
+    ):
+        race_res = await service.add_member(guild, channel, actor=actor, target=target)  # type: ignore[arg-type]
+    assert race_res.ok is False
+    assert "not an open ticket" in race_res.message.lower()
+
+    # 3. On Discord reconcile failure, DB stays dirty (no compensation rollback) & replies pending.
+    fake_resp = MagicMock(status=403, reason="Forbidden")
+    channel.set_permissions = AsyncMock(side_effect=discord.HTTPException(fake_resp, "denied"))
+    guild.get_channel.side_effect = {ticket.channel_id: channel}.get
+    guild.get_role.return_value = MagicMock(spec=discord.Role, id=20)
+    guild.get_member.side_effect = {10: MagicMock(spec=discord.Member, id=10), 30: target}.get
+    add_m = AsyncMock(return_value=(ticket, True))
+    audit_m = AsyncMock()
+    with (
+        patch(
+            "shadow_bot.services.tickets.tickets_db.get_ticket_by_channel",
+            AsyncMock(return_value=ticket),
+        ),
+        patch("shadow_bot.services.tickets.tickets_db.get_ticket", AsyncMock(return_value=ticket)),
+        patch(
+            "shadow_bot.services.tickets.tickets_db.get_ticket_type", AsyncMock(return_value=ttype)
+        ),
         patch("shadow_bot.services.tickets.tickets_db.add_ticket_member", add_m),
-        patch("shadow_bot.services.tickets.tickets_db.remove_ticket_member", remove_m),
+        patch("shadow_bot.services.tickets.logging_db.record_bot_audit_event", audit_m),
     ):
         res = await service.add_member(guild, channel, actor=actor, target=target)  # type: ignore[arg-type]
-
-    assert res.ok is False
+    assert res.ok is True
+    assert "sync pending" in res.message.lower()
     add_m.assert_awaited_once()
-    remove_m.assert_awaited_once()  # Reverted DB row on Discord failure.
+    audit_m.assert_awaited_once()
 
-    # Cap enforcement returns a clean failure message without touching Discord.
+    # 4. Cap enforcement returns a clean failure message without touching Discord.
     channel.set_permissions = AsyncMock()
     with (
         patch(
@@ -1768,3 +2113,398 @@ async def test_persistent_controls_strict_uuid_and_channel_guild_binding() -> No
     await sel.callback(sel_interaction)
     sel_interaction.response.send_message.assert_awaited_once()
     assert "different server" in sel_interaction.response.send_message.call_args.args[0].lower()
+
+
+# --- Fix round 2 tests (Designs A & B + multi-message panel) -----------------
+
+
+@pytest.mark.asyncio
+async def test_lost_lease_mid_upload_stops_without_further_sends_audit_delete_or_rollback(
+    closing_ticket_recovery,
+    monkeypatch,
+) -> None:
+    flow = closing_ticket_recovery
+    # Force 2 batches (>10 parts) so we can lose the lease between batch 1 and batch 2.
+    flow.guild.filesize_limit = 1400
+
+    async def history(*, limit, oldest_first):
+        for i in range(30):
+            yield SimpleNamespace(
+                author=SimpleNamespace(display_name="Alice", id=10),
+                created_at=flow.ticket.opened_at + timedelta(seconds=i),
+                content=f"msg-{i:02d}-" + ("A" * 350),
+            )
+
+    send_count = 0
+
+    async def _send(**kwargs):
+        nonlocal send_count
+        send_count += 1
+        # Simulate another worker stealing the lease right after batch 1 is sent.
+        if send_count == 1:
+            flow.ticket.close_claim_token = uuid.uuid4()
+        return SimpleNamespace(
+            id=9100 + send_count,
+            jump_url=f"https://discord.com/channels/100/8001/{9100 + send_count}",
+        )
+
+    revert_mock = AsyncMock()
+    monkeypatch.setattr(
+        "shadow_bot.services.tickets.tickets_db.revert_closing_to_open", revert_mock
+    )
+    flow.channel.history = history
+    flow.transcript.send.side_effect = _send
+
+    stats = await flow.service.run_recovery_tick()
+
+    assert stats["resumed"] == 0
+    assert send_count == 1  # Stopped immediately; batch 2 was never sent.
+    flow.audit.assert_not_awaited()
+    flow.channel.delete.assert_not_awaited()
+    flow.mark_closed.assert_not_awaited()
+    revert_mock.assert_not_awaited()  # Never rolls back a ticket it no longer owns.
+
+
+@pytest.mark.asyncio
+async def test_recovery_uses_fresh_claimed_row_not_stale_snapshot(monkeypatch) -> None:
+    bot = _make_fake_bot()
+    service = TicketService(bot)
+
+    # Stale snapshot read before claiming shows transcript_complete=False.
+    stale_ticket = _make_ticket_obj(status=TicketStatus.CLOSING.value)
+    stale_ticket.transcript_complete = False
+    stale_ticket.transcript_message_url = None
+
+    # Fresh row returned by claim_closing_ticket shows transcript was already completed!
+    fresh_token = uuid.uuid4()
+    fresh_ticket = _make_ticket_obj(status=TicketStatus.CLOSING.value)
+    fresh_ticket.id = stale_ticket.id
+    fresh_ticket.type_id = stale_ticket.type_id
+    fresh_ticket.channel_id = stale_ticket.channel_id
+    fresh_ticket.close_claim_token = fresh_token
+    fresh_ticket.close_claimed_until = datetime.now(UTC) + timedelta(seconds=120)
+    fresh_ticket.transcript_complete = True
+    fresh_ticket.transcript_message_url = "https://discord.com/channels/100/8001/9999"
+
+    ttype = _make_type_obj(stale_ticket.type_id)
+    settings = _make_settings_obj(transcript_channel_id=8001)
+
+    channel = MagicMock(spec=discord.TextChannel, id=stale_ticket.channel_id)
+    channel.delete = AsyncMock()
+    transcript_ch = MagicMock(spec=discord.TextChannel, id=8001)
+    transcript_ch.send = AsyncMock()
+
+    guild = MagicMock(spec=discord.Guild, id=100)
+    guild.name = "Test"
+    guild.get_channel.side_effect = {stale_ticket.channel_id: channel, 8001: transcript_ch}.get
+    bot.get_guild.return_value = guild
+
+    audit_m = AsyncMock(return_value=True)
+    closed_m = AsyncMock(return_value=fresh_ticket)
+
+    monkeypatch.setattr(
+        "shadow_bot.services.tickets.tickets_db.list_dirty_transcript_settings",
+        AsyncMock(return_value=[]),
+    )
+    monkeypatch.setattr(
+        "shadow_bot.services.tickets.tickets_db.list_active_tickets_with_types",
+        AsyncMock(return_value=[(stale_ticket, ttype, settings)]),
+    )
+    monkeypatch.setattr(
+        "shadow_bot.services.tickets.tickets_db.claim_closing_ticket",
+        AsyncMock(return_value=fresh_ticket),
+    )
+    monkeypatch.setattr(
+        "shadow_bot.services.tickets.tickets_db.renew_closing_ticket_claim",
+        AsyncMock(return_value=fresh_ticket),
+    )
+    monkeypatch.setattr(
+        "shadow_bot.services.tickets.tickets_db.record_close_audit_once",
+        audit_m,
+    )
+    monkeypatch.setattr(
+        "shadow_bot.services.tickets.tickets_db.mark_ticket_closed",
+        closed_m,
+    )
+
+    stats = await service.run_recovery_tick()
+
+    assert stats["resumed"] == 1
+    # Used fresh_ticket (transcript_complete=True), so no re-upload occurred!
+    transcript_ch.send.assert_not_awaited()
+    channel.delete.assert_awaited_once()
+    closed_m.assert_awaited_once()
+    assert (
+        closed_m.call_args.kwargs["transcript_message_url"] == fresh_ticket.transcript_message_url
+    )
+
+
+@pytest.mark.asyncio
+async def test_partial_upload_resume_deletes_old_partial_messages_and_reposts_cleanly(
+    closing_ticket_recovery,
+) -> None:
+    flow = closing_ticket_recovery
+    # Simulate a previous worker that crashed after sending 2 partial messages.
+    flow.ticket.transcript_message_ids = [7001, 7002]
+    flow.ticket.transcript_complete = False
+
+    deleted_partial_ids: list[int] = []
+
+    def _get_partial(mid: int):
+        async def _del():
+            deleted_partial_ids.append(mid)
+
+        return SimpleNamespace(delete=_del)
+
+    flow.transcript.get_partial_message = _get_partial
+
+    async def history(*, limit, oldest_first):
+        yield SimpleNamespace(
+            author=SimpleNamespace(display_name="Alice", id=10),
+            created_at=flow.ticket.opened_at,
+            content="hello world",
+        )
+
+    flow.channel.history = history
+
+    stats = await flow.service.run_recovery_tick()
+
+    assert stats["resumed"] == 1
+    assert deleted_partial_ids == [7001, 7002]
+    flow.clear_msgs.assert_awaited_once_with(flow.ticket.id)
+    flow.transcript.send.assert_awaited_once()
+    assert flow.ticket.transcript_complete is True
+    assert flow.ticket.transcript_message_ids == [9001]
+
+
+@pytest.mark.asyncio
+async def test_audit_written_once_across_crash_and_retry_with_transcripts_disabled(
+    closing_ticket_recovery,
+) -> None:
+    flow = closing_ticket_recovery
+    flow.settings.transcripts_enabled = False
+
+    resp = MagicMock(status=503, reason="Service Unavailable")
+    flow.channel.delete.side_effect = [discord.HTTPException(resp, "retry"), None]
+
+    # Tick 1: writes audit once, fails channel delete, releases claim.
+    stats1 = await flow.service.run_recovery_tick()
+    assert stats1["resumed"] == 0
+    flow.audit.assert_awaited_once()
+    assert flow.ticket.close_audited_at is not None
+
+    # Tick 2: audit already persisted -> skipped; channel deleted and finalized.
+    stats2 = await flow.service.run_recovery_tick()
+    assert stats2["resumed"] == 1
+    flow.audit.assert_awaited_once()  # Still strictly once!
+    flow.transcript.send.assert_not_awaited()
+    assert flow.channel.delete.await_count == 2
+    flow.mark_closed.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_recovery_preserves_persisted_close_kind_for_auto_close(
+    closing_ticket_recovery,
+) -> None:
+    flow = closing_ticket_recovery
+    flow.ticket.close_kind = "auto_inactive"
+    flow.ticket.closed_by_user_id = None
+    flow.ticket.close_reason = "Auto-closed after 24h of inactivity"
+
+    async def history(*, limit, oldest_first):
+        if False:
+            yield None
+
+    flow.channel.history = history
+
+    stats = await flow.service.run_recovery_tick()
+
+    assert stats["resumed"] == 1
+    flow.audit.assert_awaited_once()
+    assert flow.audit.call_args.kwargs["event_type"] == "ticket_auto_closed"
+
+
+@pytest.mark.asyncio
+async def test_close_aborts_and_rolls_back_when_readonly_reconcile_fails() -> None:
+    bot = _make_fake_bot()
+    service = TicketService(bot)
+
+    ticket = _make_ticket_obj(opener_user_id=10)
+    ttype = _make_type_obj(ticket.type_id, manage_role_ids=[20])
+    settings = _make_settings_obj(transcript_channel_id=8001)
+
+    everyone = MagicMock(spec=discord.Role, id=100)
+    bot_member = MagicMock(spec=discord.Member, id=999)
+    mgr_role = MagicMock(spec=discord.Role, id=20)
+    opener = MagicMock(spec=discord.Member, id=10)
+
+    ticket_channel = MagicMock(spec=discord.TextChannel, id=ticket.channel_id)
+    ticket_channel.overwrites = {}
+    fake_403 = MagicMock(status=403, reason="Forbidden")
+    ticket_channel.set_permissions = AsyncMock(side_effect=discord.HTTPException(fake_403, "nope"))
+    history_called = False
+
+    async def _history(**kwargs):
+        nonlocal history_called
+        history_called = True
+        if False:
+            yield None
+
+    ticket_channel.history = _history
+    ticket_channel.delete = AsyncMock()
+
+    transcript_channel = MagicMock(spec=discord.TextChannel, id=8001)
+    transcript_channel.send = AsyncMock()
+
+    guild = MagicMock(spec=discord.Guild, id=100, owner_id=1)
+    guild.name = "Test"
+    guild.default_role = everyone
+    guild.me = bot_member
+    guild.get_role.side_effect = {20: mgr_role}.get
+    guild.get_member.side_effect = {10: opener}.get
+    guild.get_channel.side_effect = {
+        ticket.channel_id: ticket_channel,
+        8001: transcript_channel,
+    }.get
+
+    claim_token = uuid.uuid4()
+
+    async def _transition(_session, tid, **kwargs):
+        ticket.status = TicketStatus.CLOSING.value
+        ticket.close_claim_token = claim_token
+        return ticket
+
+    revert_mock = AsyncMock(return_value=ticket)
+
+    with (
+        patch("shadow_bot.services.tickets.tickets_db.get_ticket", AsyncMock(return_value=ticket)),
+        patch(
+            "shadow_bot.services.tickets.tickets_db.get_ticket_type", AsyncMock(return_value=ttype)
+        ),
+        patch(
+            "shadow_bot.services.tickets.tickets_db.get_ticket_settings",
+            AsyncMock(return_value=settings),
+        ),
+        patch("shadow_bot.services.tickets.tickets_db.transition_open_to_closing", _transition),
+        patch(
+            "shadow_bot.services.tickets.tickets_db.renew_closing_ticket_claim",
+            AsyncMock(return_value=ticket),
+        ),
+        patch("shadow_bot.services.tickets.tickets_db.revert_closing_to_open", revert_mock),
+    ):
+        res = await service.close_ticket(
+            guild, ticket.id, actor_user_id=20, actor_role_ids=[20], reason="done"
+        )
+
+    assert res.ok is False
+    assert "read-only" in res.message.lower()
+    assert history_called is False  # Never read history when read-only reconcile failed!
+    transcript_channel.send.assert_not_awaited()
+    ticket_channel.delete.assert_not_awaited()
+    revert_mock.assert_awaited_once()
+    assert revert_mock.call_args.args[2] == claim_token
+
+
+@pytest.mark.asyncio
+async def test_panel_republish_edits_in_place_and_deletes_leftover_continuations() -> None:
+    bot = _make_fake_bot()
+    cog = TicketsCog(bot)
+    cog._require_manage_tickets = AsyncMock(return_value=Authority.GUILD_OWNER)  # type: ignore[method-assign]
+
+    # Build 130 types (> 125 per message) for a 2-message panel, then shrink to 3 types (1 message).
+    types_many = [_make_type_obj(uuid.uuid4()) for _ in range(130)]
+    for i, t in enumerate(types_many):
+        t.label = f"Type {i + 1}"
+
+    msg_1001 = MagicMock(id=1001)
+    msg_1001.edit = AsyncMock(return_value=msg_1001)
+    msg_1001.delete = AsyncMock()
+    msg_1002 = MagicMock(id=1002)
+    msg_1002.edit = AsyncMock(return_value=msg_1002)
+    msg_1002.delete = AsyncMock()
+
+    channel = MagicMock(spec=discord.TextChannel, id=5555)
+    channel.mention = "<#5555>"
+    channel.permissions_for.return_value = SimpleNamespace(
+        view_channel=True, send_messages=True, embed_links=True
+    )
+    channel.fetch_message = AsyncMock(side_effect=lambda mid: {1001: msg_1001, 1002: msg_1002}[mid])
+    channel.send = AsyncMock(side_effect=[msg_1001, msg_1002])
+
+    guild = MagicMock(spec=discord.Guild, id=100)
+    guild.me = MagicMock(spec=discord.Member, id=999)
+
+    interaction = MagicMock()
+    interaction.guild = guild
+    interaction.guild_id = 100
+    interaction.user = SimpleNamespace(id=1)
+    interaction.response = MagicMock()
+    interaction.response.send_message = AsyncMock()
+
+    settings = _make_settings_obj()
+    saved_ids: list[list[int]] = []
+
+    async def _set_panel(_session, gid, cid, mids):
+        settings.panel_channel_id = cid
+        settings.panel_message_ids = list(mids)
+        saved_ids.append(list(mids))
+        return settings
+
+    # 1. Initial publish of 130 types -> posts 2 messages [1001, 1002].
+    with (
+        patch(
+            "shadow_bot.cogs.tickets.tickets_db.list_ticket_types",
+            AsyncMock(return_value=types_many),
+        ),
+        patch(
+            "shadow_bot.cogs.tickets.tickets_db.get_ticket_settings",
+            AsyncMock(return_value=settings),
+        ),
+        patch("shadow_bot.cogs.tickets.tickets_db.set_panel_location", _set_panel),
+        patch("shadow_bot.cogs.tickets.logging_db.record_bot_audit_event", AsyncMock()),
+    ):
+        await cog.tickets_panel.callback(cog, interaction, channel)
+
+    assert saved_ids[-1] == [1001, 1002]
+    assert channel.send.await_count == 2
+
+    # 2. Republish with 130 types -> edits both 1001 and 1002 in place (no new sends).
+    channel.send.reset_mock()
+    with (
+        patch(
+            "shadow_bot.cogs.tickets.tickets_db.list_ticket_types",
+            AsyncMock(return_value=types_many),
+        ),
+        patch(
+            "shadow_bot.cogs.tickets.tickets_db.get_ticket_settings",
+            AsyncMock(return_value=settings),
+        ),
+        patch("shadow_bot.cogs.tickets.tickets_db.set_panel_location", _set_panel),
+        patch("shadow_bot.cogs.tickets.logging_db.record_bot_audit_event", AsyncMock()),
+    ):
+        await cog.tickets_panel.callback(cog, interaction, channel)
+
+    assert saved_ids[-1] == [1001, 1002]
+    channel.send.assert_not_awaited()
+    msg_1001.edit.assert_awaited_once()
+    msg_1002.edit.assert_awaited_once()
+
+    # 3. Republish with 3 types -> edits 1001 in place and deletes leftover continuation 1002!
+    msg_1001.edit.reset_mock()
+    with (
+        patch(
+            "shadow_bot.cogs.tickets.tickets_db.list_ticket_types",
+            AsyncMock(return_value=types_many[:3]),
+        ),
+        patch(
+            "shadow_bot.cogs.tickets.tickets_db.get_ticket_settings",
+            AsyncMock(return_value=settings),
+        ),
+        patch("shadow_bot.cogs.tickets.tickets_db.set_panel_location", _set_panel),
+        patch("shadow_bot.cogs.tickets.logging_db.record_bot_audit_event", AsyncMock()),
+    ):
+        await cog.tickets_panel.callback(cog, interaction, channel)
+
+    assert saved_ids[-1] == [1001]
+    msg_1001.edit.assert_awaited_once()
+    msg_1002.delete.assert_awaited_once()
