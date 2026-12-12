@@ -801,7 +801,7 @@ class LoggingCog(commands.Cog):
             title_parts.append(category)
         if event_type:
             title_parts.append(event_type)
-        title = " — ".join(title_parts)
+        title = truncate_text(" — ".join(title_parts), 256)
 
         if not entries:
             description = "No matching audit events found."
@@ -1258,6 +1258,9 @@ class LoggingCog(commands.Cog):
             and after.channel is not None
             and before.channel.id != after.channel.id
         ):
+            settings = await self.service.get_settings(member.guild.id)
+            if before.channel.id in settings.ignored_channel_ids:
+                return
             await self.service.record_server_event(
                 member.guild,
                 LogCategory.VOICE,

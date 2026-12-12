@@ -421,7 +421,7 @@ class MediaCog(commands.Cog):
 
         if server_channel is not None:
             try:
-                await server_channel.send(notice)
+                await server_channel.send(notice, allowed_mentions=discord.AllowedMentions.none())
             except discord.HTTPException:
                 LOGGER.warning(
                     "Could not post media request notice to server channel %s", server_channel.id
@@ -430,7 +430,7 @@ class MediaCog(commands.Cog):
         channel = await self._log_channel(interaction.guild_id)
         if channel is not None and (server_channel is None or channel.id != server_channel.id):
             try:
-                await channel.send(notice)
+                await channel.send(notice, allowed_mentions=discord.AllowedMentions.none())
             except discord.HTTPException:
                 LOGGER.warning("Could not post media request notice to global log")
 
@@ -490,7 +490,9 @@ class MediaCog(commands.Cog):
 
         if server_channel is not None:
             try:
-                await server_channel.send(report_text)
+                await server_channel.send(
+                    report_text, allowed_mentions=discord.AllowedMentions.none()
+                )
             except discord.HTTPException:
                 LOGGER.warning(
                     "Could not post issue report to server channel %s", server_channel.id
@@ -499,7 +501,7 @@ class MediaCog(commands.Cog):
         channel = await self._log_channel(interaction.guild_id)
         if channel is not None and (server_channel is None or channel.id != server_channel.id):
             try:
-                await channel.send(report_text)
+                await channel.send(report_text, allowed_mentions=discord.AllowedMentions.none())
             except discord.HTTPException:
                 LOGGER.warning("Could not post issue report to global log")
 

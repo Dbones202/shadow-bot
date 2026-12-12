@@ -226,6 +226,7 @@ async def test_handle_selection_posts_to_media_channel_and_dedups_log_channel() 
 
     assert shared_channel.send.await_count == 1
     assert "Arrival (2016)" in shared_channel.send.await_args.args[0]
+    assert shared_channel.send.await_args.kwargs["allowed_mentions"].to_dict() == {"parse": []}
     assert "<#500>" in interaction.followup.send.await_args.args[0]
     assert audit_mock.await_count == 1
     assert audit_mock.await_args.kwargs["event_type"] == "media_requested"
@@ -263,6 +264,8 @@ async def test_report_issue_posts_to_both_server_and_distinct_global_log() -> No
     assert server_channel.send.await_count == 1
     assert log_channel.send.await_count == 1
     assert "Wrong audio language" in server_channel.send.await_args.args[0]
+    for channel in (server_channel, log_channel):
+        assert channel.send.await_args.kwargs["allowed_mentions"].to_dict() == {"parse": []}
     assert audit_mock.await_count == 1
     assert audit_mock.await_args.kwargs["event_type"] == "media_issue_reported"
     assert audit_mock.await_args.kwargs["actor_user_id"] == 42

@@ -10,13 +10,13 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 import pytest_asyncio
-from sqlalchemy import select, text
+from sqlalchemy import delete, select, text
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from shadow_bot.db import economy
 from shadow_bot.db import logging as logging_db
 from shadow_bot.db.member_cleanup import delete_member_economy
-from shadow_bot.db.models import AuditEvent, GuildSettings, ServerLogEvent
+from shadow_bot.db.models import AuditEvent, GuildLogSettings, GuildSettings, ServerLogEvent
 from shadow_bot.domain.logging import (
     DEFAULT_ENABLED_CATEGORY_VALUES,
     LogCategory,
@@ -36,6 +36,7 @@ OTHER_GUILD = 888_000_000_000_000_002
 OWNER = 100_000_000_000_000_001
 ALICE = 200_000_000_000_000_002
 BOB = 300_000_000_000_000_003
+NEW_GUILD = 888_000_000_000_000_003
 
 
 @pytest_asyncio.fixture
@@ -65,6 +66,30 @@ async def test_settings_row_created_with_defaults(sessions) -> None:
     assert settings.message_content_mode == MessageContentMode.DATABASE.value
     assert settings.ignored_channel_ids == []
     assert settings.media_log_channel_id is None
+
+
+async def test_logging_creates_parent_without_enabling_economy_and_cascades_on_delete(
+    sessions,
+) -> None:
+    async with sessions.begin() as session:
+        event = await logging_db.insert_server_log_event(
+            session, NEW_GUILD, category=LogCategory.MEMBERS, event_type="member_join"
+        )
+        await logging_db.get_or_create_log_settings(session, NEW_GUILD)
+        audit = await logging_db.record_bot_audit_event(
+            session, NEW_GUILD, event_type="media_requested", actor_user_id=ALICE
+        )
+
+    async with sessions.begin() as session:
+        parent = await session.get(GuildSettings, NEW_GUILD)
+        assert parent is not None
+        assert parent.economy_enabled is False
+        await session.execute(delete(GuildSettings).where(GuildSettings.guild_id == NEW_GUILD))
+
+    async with sessions() as session:
+        assert await session.get(GuildLogSettings, NEW_GUILD) is None
+        assert await session.get(ServerLogEvent, event.id) is None
+        assert await session.get(AuditEvent, audit.id) is None
 
 
 async def test_server_event_stores_content_only_in_database_mode(sessions) -> None:
@@ -111,6 +136,10 @@ async def test_outbox_selects_unposted_oldest_first_and_marks_posted(sessions) -
         e2 = await logging_db.record_bot_audit_event(
             session, GUILD, event_type="media_requested", actor_user_id=BOB, details={"title": "B"}
         )
+        # PostgreSQL now() is constant within a transaction. Use distinct timestamps
+        # to exercise chronological ordering independently of the UUID tie-breaker.
+        e1.created_at = datetime(2026, 12, 11, tzinfo=UTC)
+        e2.created_at = e1.created_at + timedelta(seconds=1)
 
     async with sessions.begin() as session:
         claimed = await logging_db.claim_unposted_audit_events(session, limit=25)
@@ -122,6 +151,20 @@ async def test_outbox_selects_unposted_oldest_first_and_marks_posted(sessions) -
     async with sessions.begin() as session:
         again = await logging_db.claim_unposted_audit_events(session, limit=25)
         assert again == []
+
+
+async def test_outbox_concurrent_claim_skips_rows_locked_by_another_worker(sessions) -> None:
+    async with sessions.begin() as session:
+        event = await logging_db.record_bot_audit_event(
+            session, GUILD, event_type="media_requested", actor_user_id=ALICE
+        )
+
+    async with sessions.begin() as first_worker:
+        first_claim = await logging_db.claim_unposted_audit_events(first_worker)
+        assert [row.id for row, _, _ in first_claim] == [event.id]
+        async with sessions.begin() as second_worker:
+            await second_worker.execute(text("SET LOCAL lock_timeout = '1s'"))
+            assert await logging_db.claim_unposted_audit_events(second_worker) == []
 
 
 async def test_purge_deletes_only_rows_past_retention_cutoffs(sessions) -> None:
@@ -188,14 +231,14 @@ async def test_member_leave_anonymizes_audit_events_but_keeps_server_log_events(
             event_type="media_requested",
             actor_user_id=ALICE,
             subject_user_id=BOB,
-            details={"title": "Dune"},
+            details={"title": "Dune", "actor_user_id": str(ALICE)},
         )
         ev_other_guild = await logging_db.record_bot_audit_event(
             session,
             OTHER_GUILD,
             event_type="media_requested",
             actor_user_id=ALICE,
-            details={"title": "Dune"},
+            details={"title": "Dune", "actor_user_id": str(ALICE)},
         )
         srv_ev = await logging_db.insert_server_log_event(
             session,
@@ -217,9 +260,11 @@ async def test_member_leave_anonymizes_audit_events_but_keeps_server_log_events(
         assert refreshed_actor is not None
         assert refreshed_actor.actor_user_id is None
         assert refreshed_actor.subject_user_id == BOB
+        assert refreshed_actor.details == {"title": "Dune"}
 
         assert refreshed_other is not None
         assert refreshed_other.actor_user_id == ALICE
+        assert refreshed_other.details["actor_user_id"] == str(ALICE)
 
         assert refreshed_srv is not None
         assert refreshed_srv.subject_user_id == ALICE

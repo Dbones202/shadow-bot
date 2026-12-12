@@ -46,6 +46,15 @@ async def delete_member_economy(session: AsyncSession, guild_id: int, user_id: i
         .where(AuditEvent.guild_id == guild_id, AuditEvent.subject_user_id == user_id)
         .values(subject_user_id=None)
     )
+    # Older and accountless writers also put the actor ID in metadata for display.
+    await session.execute(
+        update(AuditEvent)
+        .where(
+            AuditEvent.guild_id == guild_id,
+            AuditEvent.details["actor_user_id"].as_string() == str(user_id),
+        )
+        .values(details=AuditEvent.details.op("-")("actor_user_id"))
+    )
     await session.execute(
         delete(EconomyAccount).where(
             EconomyAccount.guild_id == guild_id,

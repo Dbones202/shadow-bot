@@ -296,7 +296,24 @@ async def test_permissions_grant_accepts_manage_logging_without_limits() -> None
 
 
 @pytest.mark.asyncio
-async def test_logging_commands_refuse_non_owner_without_manage_logging() -> None:
+@pytest.mark.parametrize(
+    ("command_name", "kwargs"),
+    [
+        ("status", {}),
+        ("enable", {"category": "messages"}),
+        ("disable", {"category": "messages"}),
+        ("channel", {"category": "messages"}),
+        ("setup_channel", {}),
+        ("content_mode", {"mode": discord.app_commands.Choice(name="Channel", value="channel")}),
+        ("ignore_channel", {"channel": SimpleNamespace(id=123)}),
+        ("unignore_channel", {"channel": SimpleNamespace(id=123)}),
+        ("media_channel", {}),
+        ("search", {}),
+    ],
+)
+async def test_logging_commands_refuse_non_owner_without_manage_logging(
+    command_name: str, kwargs: dict
+) -> None:
     bot = _make_bot()
     cog = LoggingCog(bot)  # type: ignore[arg-type]
     interaction = SimpleNamespace(
@@ -306,14 +323,178 @@ async def test_logging_commands_refuse_non_owner_without_manage_logging() -> Non
         response=SimpleNamespace(send_message=AsyncMock()),
     )
 
-    with patch(
-        "shadow_bot.cogs.logging_cog.resolve_capability",
-        AsyncMock(return_value=(Authority.NONE, DENIED_GRANT)),
-    ):
-        await cog.status.callback(cog, interaction)
+    resolve = AsyncMock(return_value=(Authority.NONE, DENIED_GRANT))
+    with patch("shadow_bot.cogs.logging_cog.resolve_capability", resolve):
+        command = getattr(cog, command_name)
+        await command.callback(cog, interaction, **kwargs)
 
-    assert "Manage logging" in interaction.response.send_message.await_args.args[0]
+    capability = Capability.VIEW_AUDIT if command_name == "search" else Capability.MANAGE_LOGGING
+    resolve.assert_awaited_once_with(bot, interaction, capability)
+    assert CAPABILITY_LABELS[capability] in interaction.response.send_message.await_args.args[0]
     assert interaction.response.send_message.await_args.kwargs["ephemeral"] is True
+
+
+def test_logging_and_audit_groups_have_no_default_permissions() -> None:
+    for group in (LoggingCog.logging_group, LoggingCog.audit_group):
+        assert group.guild_only
+        assert group.default_permissions is None
+
+
+@pytest.mark.asyncio
+async def test_permissions_list_and_check_display_manage_logging_without_limits() -> None:
+    bot = _make_bot()
+    cog = PermissionsCog(bot)  # type: ignore[arg-type]
+    role = SimpleNamespace(id=123)
+    interaction = SimpleNamespace(
+        guild_id=100,
+        guild=SimpleNamespace(owner_id=1),
+        user=SimpleNamespace(id=42, display_name="Moderator", roles=[role]),
+        response=SimpleNamespace(send_message=AsyncMock()),
+    )
+    with (
+        patch.object(cog, "_authorise", AsyncMock(return_value=(None, Authority.DELEGATED))),
+        patch(
+            "shadow_bot.cogs.permissions.permissions_db.list_grants",
+            AsyncMock(return_value=[SimpleNamespace(role_id=123, capability="manage_logging")]),
+        ),
+        patch("shadow_bot.cogs.permissions.economy.get_settings", AsyncMock(return_value=None)),
+        patch(
+            "shadow_bot.cogs.permissions.permissions_db.effective_grants_for_roles",
+            AsyncMock(return_value={Capability.MANAGE_LOGGING: UNLIMITED_GRANT}),
+        ),
+    ):
+        await cog.list_grants.callback(cog, interaction)
+        await cog.check.callback(cog, interaction)
+
+    descriptions = [
+        call.kwargs["embed"].description
+        for call in interaction.response.send_message.await_args_list
+    ]
+    assert descriptions == ["<@&123>\n• **Manage logging**", "• **Manage logging**"]
+
+
+@pytest.mark.asyncio
+async def test_logging_setup_uses_private_channel_overwrites() -> None:
+    cog = LoggingCog(_make_bot())  # type: ignore[arg-type]
+    everyone, owner, bot_member, auditor = (discord.Object(id) for id in range(1, 5))
+    created = SimpleNamespace(id=123, mention="<#123>")
+    guild = SimpleNamespace(
+        id=100,
+        owner_id=owner.id,
+        owner=owner,
+        default_role=everyone,
+        me=bot_member,
+        get_role=MagicMock(return_value=auditor),
+        create_text_channel=AsyncMock(return_value=created),
+    )
+    interaction = SimpleNamespace(
+        guild_id=guild.id,
+        guild=guild,
+        user=owner,
+        response=SimpleNamespace(send_message=AsyncMock()),
+    )
+    route = AsyncMock(return_value=(SimpleNamespace(enabled_categories=["members"]), {}))
+    with (
+        patch(
+            "shadow_bot.cogs.logging_cog.permissions_db.list_grants",
+            AsyncMock(return_value=[SimpleNamespace(role_id=auditor.id)]),
+        ) as list_grants,
+        patch("shadow_bot.cogs.logging_cog.logging_db.route_enabled_categories_to_channel", route),
+        patch("shadow_bot.cogs.logging_cog.logging_db.record_bot_audit_event", AsyncMock()),
+    ):
+        await cog.setup_channel.callback(cog, interaction)
+
+    assert list_grants.await_args.kwargs == {"capability": Capability.VIEW_AUDIT}
+    channel_kwargs = guild.create_text_channel.await_args.kwargs
+    assert channel_kwargs["name"] == "audit-logs"
+    overwrites = channel_kwargs["overwrites"]
+    assert overwrites == {
+        everyone: discord.PermissionOverwrite(view_channel=False),
+        owner: discord.PermissionOverwrite(view_channel=True),
+        bot_member: discord.PermissionOverwrite(
+            view_channel=True, send_messages=True, embed_links=True
+        ),
+        auditor: discord.PermissionOverwrite(view_channel=True, send_messages=False),
+    }
+    assert route.await_args.args[1:] == (guild.id, created.id)
+
+
+@pytest.mark.asyncio
+@pytest.mark.xfail(strict=True, reason="A cache miss can repopulate settings after invalidation")
+async def test_cache_fill_cannot_restore_settings_invalidated_during_read() -> None:
+    service = AuditLogService(_make_bot())  # type: ignore[arg-type]
+    guild_id = 100
+    latest = SimpleNamespace(
+        enabled_categories=["messages"],
+        category_channels={},
+        message_content_mode="channel",
+        ignored_channel_ids=[],
+        media_log_channel_id=None,
+    )
+
+    async def read_settings(_session, guild_id: int):
+        if read.await_count == 1:
+            service.invalidate(guild_id)
+            return None  # The read started before settings were saved.
+        return latest
+
+    read = AsyncMock(side_effect=read_settings)
+    with patch("shadow_bot.services.audit_log.logging_db.get_log_settings", read):
+        await service.get_settings(guild_id)
+        current = await service.get_settings(guild_id)
+
+    assert current.message_content_mode is MessageContentMode.CHANNEL
+
+
+@pytest.mark.asyncio
+async def test_audit_search_title_fits_discord_limit_for_free_text_filter() -> None:
+    cog = LoggingCog(_make_bot())  # type: ignore[arg-type]
+    with (
+        patch.object(
+            cog.service, "get_settings", AsyncMock(return_value=CachedLogSettings.defaults())
+        ),
+        patch("shadow_bot.cogs.logging_cog.economy_db.get_settings", AsyncMock(return_value=None)),
+        patch(
+            "shadow_bot.cogs.logging_cog.logging_db.search_unified_audit",
+            AsyncMock(return_value=([], 0)),
+        ),
+    ):
+        embed, _ = await cog._build_search_embed(
+            guild_id=100,
+            category=None,
+            subject_id=None,
+            actor_id=None,
+            event_type="x" * 300,
+            days=7,
+            page=1,
+        )
+
+    assert embed.title is not None
+    assert len(embed.title) <= 256
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("ignored", "expected"), [(1, 0), (None, 1)])
+async def test_voice_move_honors_ignored_source_channel(ignored: int | None, expected: int) -> None:
+    cog = LoggingCog(_make_bot())  # type: ignore[arg-type]
+    settings = CachedLogSettings(
+        enabled_categories=frozenset({"voice"}),
+        category_channels={},
+        message_content_mode=MessageContentMode.DATABASE,
+        ignored_channel_ids=frozenset({ignored} if ignored is not None else ()),
+        media_log_channel_id=None,
+    )
+    member = SimpleNamespace(id=1, guild=SimpleNamespace(id=100))
+    before = SimpleNamespace(channel=SimpleNamespace(id=1))
+    after = SimpleNamespace(channel=SimpleNamespace(id=2))
+    record = AsyncMock()
+    with (
+        patch.object(cog.service, "get_settings", AsyncMock(return_value=settings)),
+        patch.object(cog.service, "record_server_event", record),
+    ):
+        await cog.on_voice_state_update(member, before, after)
+
+    assert record.await_count == expected
 
 
 @pytest.mark.asyncio
