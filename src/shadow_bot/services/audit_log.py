@@ -8,6 +8,7 @@ import time
 import uuid
 from collections import OrderedDict
 from dataclasses import dataclass
+from datetime import datetime
 from typing import TYPE_CHECKING, Any
 
 import discord
@@ -294,7 +295,9 @@ class AuditLogService:
             return False
 
         event_details = dict(details or {})
-        stored_content = content_for_storage(settings.message_content_mode, content)
+        # D2 is decided by the committed mode read inside the insert transaction, never by
+        # the cache: a stale snapshot (or another process's cache) must not store text.
+        content_mode = settings.message_content_mode
 
         for attempt in range(2):
             needs_ensure = guild.id not in self._ensured_guilds
@@ -302,6 +305,11 @@ class AuditLogService:
                 async with self.bot.database.sessions.begin() as session:
                     if needs_ensure:
                         await logging_db.get_or_create_log_settings(session, guild.id)
+                    committed_mode = await logging_db.read_content_mode_for_insert(
+                        session, guild.id
+                    )
+                    content_mode = committed_mode or settings.message_content_mode
+                    stored_content = content_for_storage(content_mode, content)
                     await logging_db.insert_server_log_event(
                         session,
                         guild.id,
@@ -343,7 +351,7 @@ class AuditLogService:
                 channel_id=channel_id,
                 details=event_details,
                 content=content,
-                content_mode=settings.message_content_mode,
+                content_mode=content_mode,
             )
             await self._send_embed(target_channel_id, spec)
 
@@ -362,7 +370,7 @@ class AuditLogService:
                 return 0, 0
 
             styles: dict[int, CurrencyStyle] = {}
-            items: list[tuple[uuid.UUID, int, AuditRow]] = []
+            items: list[tuple[uuid.UUID, int, AuditRow, datetime | None]] = []
             for event, actor_uid, subject_uid in claimed:
                 if event.guild_id not in styles:
                     guild_settings = await economy_db.get_settings(session, event.guild_id)
@@ -383,13 +391,14 @@ class AuditLogService:
                             actor_user_id=actor_uid,
                             subject_user_id=subject_uid,
                         ),
+                        getattr(event, "outbox_claimed_until", None),
                     )
                 )
 
         marked_count = 0
         no_channel_ids: list[uuid.UUID] = []
 
-        for event_id, guild_id, row in items:
+        for event_id, guild_id, row, claimed_until in items:
             settings = await self.get_settings(guild_id)
             channel_id = (
                 settings.category_channels.get(LogCategory.BOT_ACTIONS.value)
@@ -398,6 +407,18 @@ class AuditLogService:
             )
             if channel_id is None:
                 no_channel_ids.append(event_id)
+                self._outbox_attempts.pop(event_id, None)
+                continue
+
+            # Re-verify (and extend) our lease right before sending. If a slow earlier send
+            # let it expire and another worker reclaimed or posted the event, skip it rather
+            # than duplicating the post. Delivery stays at-least-once only for a send that
+            # itself outlives the fresh lease.
+            async with self.bot.database.sessions.begin() as lease_session:
+                renewed = await logging_db.renew_audit_event_lease(
+                    lease_session, event_id, claimed_until
+                )
+            if renewed is None:
                 self._outbox_attempts.pop(event_id, None)
                 continue
 

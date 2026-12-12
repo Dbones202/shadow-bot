@@ -549,3 +549,61 @@ async def test_record_server_event_recovers_after_parent_guild_settings_deleted(
             .all()
         )
         assert [r.subject_user_id for r in rows] == [BOB]
+
+
+async def test_stale_worker_cannot_renew_a_lease_another_worker_reclaimed(sessions) -> None:
+    """Regression: a worker whose lease expired mid-send must not send its old batch."""
+    async with sessions.begin() as session:
+        event = await logging_db.record_bot_audit_event(
+            session, GUILD, event_type="media_requested", actor_user_id=ALICE
+        )
+
+    async with sessions.begin() as worker_a:
+        [(claimed_a, _, _)] = await logging_db.claim_unposted_audit_events(worker_a)
+        lease_a = claimed_a.outbox_claimed_until
+    assert lease_a is not None
+
+    # Worker A stalls; its lease expires and worker B reclaims the event.
+    async with sessions.begin() as session:
+        await session.execute(
+            text(
+                "UPDATE audit_events SET outbox_claimed_until = now() - interval '1 second' "
+                "WHERE id = :id"
+            ),
+            {"id": event.id},
+        )
+    async with sessions.begin() as worker_b:
+        [(claimed_b, _, _)] = await logging_db.claim_unposted_audit_events(worker_b)
+        lease_b = claimed_b.outbox_claimed_until
+
+    # A's stale lease no longer matches, so A must skip; B's lease renews.
+    async with sessions.begin() as worker_a:
+        assert await logging_db.renew_audit_event_lease(worker_a, event.id, lease_a) is None
+    async with sessions.begin() as worker_b:
+        assert await logging_db.renew_audit_event_lease(worker_b, event.id, lease_b) is not None
+
+    # Once posted, no lease can be renewed.
+    async with sessions.begin() as session:
+        await logging_db.mark_audit_events_posted(session, [event.id])
+    async with sessions.begin() as worker_b:
+        assert await logging_db.renew_audit_event_lease(worker_b, event.id, lease_b) is None
+
+
+async def test_content_mode_for_insert_reads_the_committed_mode(sessions) -> None:
+    """Regression (D2): the insert path sees the committed mode, not a cached snapshot."""
+    async with sessions.begin() as session:
+        assert await logging_db.read_content_mode_for_insert(session, NEW_GUILD) is None
+        await logging_db.get_or_create_log_settings(session, GUILD)
+        assert (
+            await logging_db.read_content_mode_for_insert(session, GUILD)
+            is MessageContentMode.DATABASE
+        )
+
+    async with sessions.begin() as session:
+        await logging_db.set_content_mode(session, GUILD, MessageContentMode.CHANNEL)
+
+    async with sessions.begin() as session:
+        assert (
+            await logging_db.read_content_mode_for_insert(session, GUILD)
+            is MessageContentMode.CHANNEL
+        )

@@ -197,6 +197,26 @@ def test_unified_audit_line_formatting_and_database_content_preview() -> None:
 # --- Capability & PermissionsCog tests ---------------------------------------
 
 
+@pytest.fixture(autouse=True)
+def _default_insert_mode_and_lease():
+    """Default stubs for the authoritative D2 read and the per-send lease check.
+
+    ``read_content_mode_for_insert`` returning ``None`` means "no committed row", so the
+    service falls back to its cached mode; the lease check succeeds unless a test overrides it.
+    """
+    with (
+        patch(
+            "shadow_bot.services.audit_log.logging_db.read_content_mode_for_insert",
+            AsyncMock(return_value=None),
+        ),
+        patch(
+            "shadow_bot.services.audit_log.logging_db.renew_audit_event_lease",
+            AsyncMock(return_value=NOW),
+        ),
+    ):
+        yield
+
+
 def _make_bot(*, enable_members_intent: bool = True, enable_message_content_intent: bool = True):
     class _SessionCM:
         async def __aenter__(self):
@@ -1655,3 +1675,86 @@ async def test_get_settings_cache_miss_gets_or_creates_row_even_for_disabled_eve
     assert recorded is False
     get_or_create.assert_awaited_once()
     assert 100 in service._ensured_guilds
+
+
+async def test_record_server_event_uses_committed_mode_over_stale_cache() -> None:
+    """Regression (D2): a stale cached ``database`` mode must not store text once the
+    committed mode is ``channel``; the channel post then carries the content."""
+    bot = _make_bot()
+    service = AuditLogService(bot)  # type: ignore[arg-type]
+    service._ensured_guilds.add(100)
+    stale = CachedLogSettings(
+        enabled_categories=frozenset({"messages"}),
+        category_channels={"messages": 555},
+        message_content_mode=MessageContentMode.DATABASE,
+        ignored_channel_ids=frozenset(),
+        media_log_channel_id=None,
+    )
+    payload = {"content": "secret deleted text"}
+    insert_mock = AsyncMock()
+    send_mock = AsyncMock(return_value=True)
+    with (
+        patch.object(service, "get_settings", AsyncMock(return_value=stale)),
+        patch.object(service, "_send_embed", send_mock),
+        patch(
+            "shadow_bot.services.audit_log.logging_db.read_content_mode_for_insert",
+            AsyncMock(return_value=MessageContentMode.CHANNEL),
+        ),
+        patch("shadow_bot.services.audit_log.logging_db.insert_server_log_event", insert_mock),
+    ):
+        assert await service.record_server_event(
+            SimpleNamespace(id=100),
+            LogCategory.MESSAGES,
+            "message_delete",
+            channel_id=1,
+            content=payload,
+        )
+    assert insert_mock.await_args.kwargs["content"] is None
+    send_mock.assert_awaited_once()
+    spec = send_mock.await_args.args[1]
+    rendered = " ".join([spec.description or ""] + [str(v) for _, v, _ in spec.fields])
+    assert "secret deleted text" in rendered
+
+
+async def test_outbox_skips_event_whose_lease_was_reclaimed() -> None:
+    """Regression: an expired lease reclaimed by another worker is not sent or marked."""
+    bot = _make_bot()
+    service = AuditLogService(bot)  # type: ignore[arg-type]
+    fake_event = SimpleNamespace(
+        id=uuid.uuid4(),
+        guild_id=100,
+        event_type="logging_config_changed",
+        succeeded=True,
+        details={"setting": "mode", "old": "a", "new": "b"},
+        created_at=NOW,
+        outbox_claimed_until=NOW,
+    )
+    settings = CachedLogSettings(
+        enabled_categories=frozenset({"bot_actions"}),
+        category_channels={"bot_actions": 555},
+        message_content_mode=MessageContentMode.DATABASE,
+        ignored_channel_ids=frozenset(),
+        media_log_channel_id=None,
+    )
+    send_mock = AsyncMock(return_value=True)
+    mark_mock = AsyncMock(return_value=1)
+    with (
+        patch.object(service, "get_settings", AsyncMock(return_value=settings)),
+        patch.object(service, "_send_embed", send_mock),
+        patch(
+            "shadow_bot.services.audit_log.economy_db.get_settings",
+            AsyncMock(return_value=None),
+        ),
+        patch(
+            "shadow_bot.services.audit_log.logging_db.claim_unposted_audit_events",
+            AsyncMock(return_value=[(fake_event, 1, None)]),
+        ),
+        patch(
+            "shadow_bot.services.audit_log.logging_db.renew_audit_event_lease",
+            AsyncMock(return_value=None),
+        ),
+        patch("shadow_bot.services.audit_log.logging_db.mark_audit_events_posted", mark_mock),
+    ):
+        assert await service.flush_outbox_batch() == 0
+    send_mock.assert_not_awaited()
+    mark_mock.assert_not_awaited()

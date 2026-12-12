@@ -247,6 +247,28 @@ async def record_bot_audit_event(
     return row
 
 
+async def read_content_mode_for_insert(
+    session: AsyncSession,
+    guild_id: int,
+) -> MessageContentMode | None:
+    """Read the guild's authoritative D2 content mode inside the insert transaction.
+
+    Takes a ``FOR SHARE`` lock on the settings row, so it waits for any in-flight
+    ``/logging content_mode`` write (which holds ``FOR UPDATE``) and always sees the
+    committed mode. This, not the in-memory cache, decides whether message text is
+    stored, so a stale cache or another bot process can never persist text after an
+    owner switches to ``channel`` mode.
+    """
+    mode = (
+        await session.execute(
+            select(GuildLogSettings.message_content_mode)
+            .where(GuildLogSettings.guild_id == guild_id)
+            .with_for_update(read=True)
+        )
+    ).scalar_one_or_none()
+    return MessageContentMode(mode) if mode else None
+
+
 async def insert_server_log_event(
     session: AsyncSession,
     guild_id: int,
@@ -345,6 +367,36 @@ async def claim_unposted_audit_events(
             subject_uid = acct_users.get(ev.subject_account_id)
         result.append((ev, actor_uid, subject_uid))
     return result
+
+
+async def renew_audit_event_lease(
+    session: AsyncSession,
+    event_id: uuid.UUID,
+    claimed_until: datetime | None,
+    *,
+    lease_seconds: int = 120,
+) -> datetime | None:
+    """Re-verify and extend this worker's lease on one event just before sending it.
+
+    Succeeds only while the row is unposted and still carries the exact lease value this
+    worker set. Returns the new lease, or ``None`` if the lease expired and another worker
+    reclaimed (or already posted) the event, in which case the caller must not send it.
+    """
+    if claimed_until is None:
+        return None
+    result = await session.execute(
+        update(AuditEvent)
+        .where(
+            AuditEvent.id == event_id,
+            AuditEvent.posted_at.is_(None),
+            AuditEvent.outbox_claimed_until == claimed_until,
+        )
+        .values(
+            outbox_claimed_until=func.now() + cast(timedelta(seconds=lease_seconds), Interval),
+        )
+        .returning(AuditEvent.outbox_claimed_until)
+    )
+    return result.scalar_one_or_none()
 
 
 async def mark_audit_events_posted(
