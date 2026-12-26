@@ -13,7 +13,7 @@ import io
 import pytest
 from PIL import Image
 
-from shadow_bot.domain.cards import CARD_WIDTH, Fighter, render_duel
+from shadow_bot.domain.cards import CARD_WIDTH, FACE, Fighter, _circle_mask, render_duel
 
 
 def _avatar(color: tuple[int, int, int] = (70, 120, 180), size: int = 128) -> bytes:
@@ -136,3 +136,26 @@ def test_a_defeated_face_loses_its_colour() -> None:
     red, green, blue = centre
     assert abs(red - green) < 12 and abs(green - blue) < 12, f"still coloured: {centre}"
     assert max(centre) < 170, f"not dimmed: {centre}"
+
+
+def test_circle_mask_is_cached_and_renders_crisp_circular_avatars() -> None:
+    _circle_mask.cache_clear()
+    first = _circle_mask(FACE)
+    second = _circle_mask(FACE)
+    assert first is second
+    assert first.size == (FACE, FACE)
+    assert first.mode == "L"
+    assert first.getpixel((0, 0)) == 0
+    assert first.getpixel((FACE // 2, FACE // 2)) == 255
+
+    # Rendering multiple faces reuses the cached mask cleanly.
+    pairs = [
+        (Fighter("A", _avatar((200, 40, 40))), Fighter("B", _avatar((40, 200, 40)), defeated=True)),
+        (Fighter("C", _avatar((40, 40, 200))), Fighter("D", _avatar((200, 200, 40)))),
+    ]
+    result = render_duel("Hungry Games", 2, pairs)
+    image = _open(result.png)
+    assert image.format == "PNG"
+    assert result.faces == 4
+    assert _circle_mask.cache_info().hits >= 4
+    assert _circle_mask(FACE) is first

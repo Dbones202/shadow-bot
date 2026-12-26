@@ -298,6 +298,8 @@ class AuditLogService:
         event_details = dict(details or {})
         # D2 is decided by the committed mode read inside the insert transaction, never by
         # the cache: a stale snapshot (or another process's cache) must not store text.
+        # Only run the FOR SHARE read when there is actually content to gate — non-message
+        # events (members, moderation, server, voice, or content=None) always store None.
         content_mode = settings.message_content_mode
 
         for attempt in range(2):
@@ -306,11 +308,14 @@ class AuditLogService:
                 async with self.bot.database.sessions.begin() as session:
                     if needs_ensure:
                         await logging_db.get_or_create_log_settings(session, guild.id)
-                    committed_mode = await logging_db.read_content_mode_for_insert(
-                        session, guild.id
-                    )
-                    content_mode = committed_mode or settings.message_content_mode
-                    stored_content = content_for_storage(content_mode, content)
+                    if content is not None:
+                        committed_mode = await logging_db.read_content_mode_for_insert(
+                            session, guild.id
+                        )
+                        content_mode = committed_mode or settings.message_content_mode
+                        stored_content = content_for_storage(content_mode, content)
+                    else:
+                        stored_content = None
                     await logging_db.insert_server_log_event(
                         session,
                         guild.id,

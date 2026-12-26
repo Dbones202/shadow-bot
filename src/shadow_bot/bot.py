@@ -39,6 +39,7 @@ EXTENSIONS: tuple[str, ...] = (
     "shadow_bot.cogs.party_games",
     "shadow_bot.cogs.logging_cog",
     "shadow_bot.cogs.tickets",
+    "shadow_bot.cogs.archive",
 )
 
 

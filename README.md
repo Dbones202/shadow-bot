@@ -22,6 +22,7 @@ separate container over the private LAN.
 - `/economy add`, `/economy remove`, `/economy reset`, and `/economy audit` — capability-gated currency creation/removal (with optional per-action and local-calendar-day limits), balance resets, and audit log viewer
 - `/logging status|enable|disable|channel|setup|content_mode|ignore|unignore|media_channel` and `/audit search` — unified per-guild audit and server-event logging (`bot_actions`, `members`, `moderation`, `messages`, `server`, `voice`), configurable message-content storage mode (`database` vs `channel`), ignored channels, per-guild media log channel override, background outbox delivery, and fixed 15-day / 365-day retention purges
 - `/tickets setup|type|rules|panel` and `/ticket open|close|add|remove` — multi-type private-channel support ticketing with per-type open/manage roles, server-wide defaults and per-type rule overrides, persistent panel buttons/select menu, `.txt` transcripts + summary embeds posted before channel deletion, throttled activity tracking, inactivity warnings/auto-close, and 5-minute crash recovery
+- `/archive status|list|server|channel` — private owner-only story and server archive exporter (gated exclusively by `ARCHIVE_OWNER_ID`, ephemeral responses falling back to an owner DM only if a long archive outlives Discord's 15-minute interaction token) writing lossless UTF-8 JSON, readable Markdown story transcripts (optional turn merging, OOC filtering, Tupperbox/PluralKit speaker separation), and SSRF-hardened Discord CDN media downloads under `ARCHIVE_OUTPUT_DIR`
 - `/permissions grant|revoke|list|check` — delegated role capability management per `ECONOMY_SPEC.md`; guild owners cannot be locked out, and Discord's Administrator permission no longer grants economy access on its own
 - `/income add|remove|list` — attach a payout and cooldown to a Discord role
 - `/collect` — members collect every income role they hold that is ready
@@ -51,7 +52,7 @@ separate container over the private LAN.
 - Tested capability combining for members holding several administrative roles
 - Hardened `systemd` unit
 
-A web dashboard is next. See `ECONOMY_SPEC.md` for the economy foundation.
+See `ECONOMY_SPEC.md` for the economy foundation.
 
 ### Command reference
 
@@ -77,6 +78,10 @@ A web dashboard is next. See `ECONOMY_SPEC.md` for the economy foundation.
 | `/ticket open [type]` | Open roles for type | Opens a new private `{type}-{number}` support ticket channel. |
 | `/ticket close [reason]` | Manage roles / opener (if allowed) | Posts the `.txt` transcript + summary embed, audits the close, and deletes the ticket channel. |
 | `/ticket add\|remove <member>` | Manage roles | Grants or revokes one extra member's access to an open ticket channel. |
+| `/archive status` | `ARCHIVE_OWNER_ID` | Shows archive configuration, output directory, and Message Content Intent status (ephemeral). |
+| `/archive list` | `ARCHIVE_OWNER_ID` | Lists saved archives on disk with timestamps and counts (ephemeral). |
+| `/archive server` | `ARCHIVE_OWNER_ID` | Exports the server's channels and threads to JSON, Markdown transcripts, media, `manifest.json`, and `README.md` (ephemeral; falls back to an owner DM only if a long archive outlives Discord's 15-minute interaction token). |
+| `/archive channel` | `ARCHIVE_OWNER_ID` | Exports a single channel (and optionally its threads) to JSON, Markdown transcript, media, and `manifest.json` (ephemeral; falls back to an owner DM only if a long archive outlives Discord's 15-minute interaction token). |
 | `/permissions grant <role> <capability> [per_action_limit] [daily_limit]` | `manage_permissions` | Grants or updates an economy capability for a Discord role (rejects `@everyone`; optional limits for currency creation/removal). |
 | `/permissions revoke <role> <capability>` | `manage_permissions` | Revokes an economy capability from a Discord role and audits the change. |
 | `/permissions list [role]` | `manage_permissions` | Lists delegated capabilities configured for this server (optionally filtered to one role). |
@@ -293,6 +298,18 @@ to the same channel). Leaving either unset does not break requests or reports.
 
 **`/report_issue <title> <issue>`** lets anyone on the media allowlist flag a problem with something already in the library — wrong-language audio, a bad rip, missing subtitles — separate from requesting something new. It is free text on both fields rather than a picker, since most of the library predates this bot and was never requested through it; if the title matches a past request, the log message credits the original requester.
 
+### Story archive
+
+`/archive status|list|server|channel` exports channels and threads to local UTF-8 JSON, readable
+Markdown transcripts (supporting optional consecutive-turn merging, OOC filtering, and
+Tupperbox/PluralKit webhook speaker separation), SSRF-hardened & 100 MB-capped Discord CDN media
+downloads, `manifest.json`, and a top-level `README.md` table of contents.
+
+- **`ARCHIVE_OWNER_ID`** — the only Discord user ID permitted to run `/archive` commands. Deliberately separate from `BOT_OWNER_IDS` and `MEDIA_OWNER_ID`; when unset, all `/archive` commands fail closed and refuse everyone. Replies, defers, edits, and followups use ephemeral responses (falling back to an owner DM only if a long archive outlives Discord's 15-minute interaction token).
+- **`ARCHIVE_OUTPUT_DIR`** — root directory for exported archives (default `/var/lib/shadow-bot/archives`). Setting a path outside `/var/lib/shadow-bot` also requires adding `ReadWritePaths=<dir>` to `deploy/shadow-bot.service` because of `ProtectSystem=strict`.
+- **`ENABLE_MESSAGE_CONTENT_INTENT=true`** — required (along with enabling **Message Content Intent** in the Discord Developer Portal) to read and export message text.
+- **`StateDirectory=shadow-bot`** — configured in `deploy/shadow-bot.service` (`StateDirectoryMode=0750`) so `/var/lib/shadow-bot/archives` stays writable while keeping `ProtectSystem=strict`.
+
 ### Store and inventory
 
 **Adding an item** is one command:
@@ -384,8 +401,10 @@ At <https://discord.com/developers/applications>:
 3. **Bot** → **Reset Token** → copy the token somewhere safe.
    This *is* a secret. It never goes in this repository, in Discord, or in a chat.
 4. **Bot** → **Privileged Gateway Intents** → enable **Server Members Intent**.
-   Leave **Message Content Intent** off — nothing reads message text yet, and
-   unused privileged intents complicate verification at 100 servers.
+   **Message Content Intent** is optional for economy and games, but required if you use
+   `/archive`, full-text `/logging` message capture, or ticket transcript message bodies.
+   Enable it in the Developer Portal before setting `ENABLE_MESSAGE_CONTENT_INTENT=true`
+   in `bot.env` (unused privileged intents complicate verification at 100 servers).
 5. **Bot** → turn **Public Bot** off while this is private.
 
 ### Install link
@@ -530,16 +549,22 @@ A healthy startup logs one `Loaded extension ...` line per cog, then
 
 1. `sudo systemctl stop shadow-bot`
 2. Copy the new files over `/opt/shadow-bot`
-3. `sudo -u shadowbot /opt/shadow-bot/.venv/bin/pip install --upgrade /opt/shadow-bot`
-4. `alembic upgrade head` with the environment loaded (section 5)
-5. `sudo systemctl start shadow-bot` and check the logs
+3. If the release changed `deploy/shadow-bot.service`, copy it to `/etc/systemd/system/` and run `sudo systemctl daemon-reload`
+4. `sudo -u shadowbot /opt/shadow-bot/.venv/bin/pip install --upgrade /opt/shadow-bot`
+5. `alembic upgrade head` with the environment loaded (section 5)
+6. `sudo systemctl start shadow-bot` and check the logs
 
+v0.21.0 requires no database migration, but updates `deploy/shadow-bot.service` to add
+`StateDirectory=shadow-bot` (`StateDirectoryMode=0750`) for `/var/lib/shadow-bot/archives` under
+`ProtectSystem=strict` — copy the unit file and run `sudo systemctl daemon-reload` before starting.
+If you set `ARCHIVE_OUTPUT_DIR` to a path outside `/var/lib/shadow-bot`, also add
+`ReadWritePaths=<dir>` to `deploy/shadow-bot.service` because of `ProtectSystem=strict`.
 v0.7.0 adds `0005` (battle cards) and a new dependency, **Pillow** — `pip install --upgrade`
 is therefore not optional either. v0.6.0 added **two** migrations: `0003` repairs CHECK constraint names created by `0001` and
 `0002` (catalog-only, no table rewrite), and `0004` is the games expansion. Run both with a
 single `alembic upgrade head`.
 
-Step 4 is **not optional when a release adds a migration.** Copying files alone leaves the code
+Step 5 is **not optional when a release adds a migration.** Copying files alone leaves the code
 expecting tables that do not exist, and the failure surfaces later as a command error rather than
 at startup. `alembic current` shows the deployed revision; `alembic heads` shows what the code
 expects. If they differ, run the upgrade.

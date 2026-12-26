@@ -100,6 +100,20 @@ def _backdrop(width: int, height: int) -> Image.Image:
     return card
 
 
+@lru_cache(maxsize=4)
+def _circle_mask(size: int) -> Image.Image:
+    """Antialiased circular alpha mask, built at 4x and cached for reuse.
+
+    ``load()`` eagerly materializes the pixel buffer so the cached mask is safe
+    for read-only reuse across ``asyncio.to_thread`` renders.
+    """
+    mask = Image.new("L", (size * 4, size * 4), 0)
+    ImageDraw.Draw(mask).ellipse([(0, 0), (size * 4 - 1, size * 4 - 1)], fill=255)
+    mask = mask.resize((size, size), Image.LANCZOS)
+    mask.load()
+    return mask
+
+
 def _circle_face(source: bytes | None, size: int, *, defeated: bool) -> Image.Image:
     """One avatar, cropped to a circle, with a ring.
 
@@ -128,12 +142,8 @@ def _circle_face(source: bytes | None, size: int, *, defeated: bool) -> Image.Im
         avatar = avatar.convert("L").convert("RGB")
         avatar = Image.blend(avatar, Image.new("RGB", avatar.size, INK), 0.45)
 
-    mask = Image.new("L", (size * 4, size * 4), 0)
-    ImageDraw.Draw(mask).ellipse([(0, 0), (size * 4 - 1, size * 4 - 1)], fill=255)
-    mask = mask.resize((size, size), Image.LANCZOS)  # cheap antialiasing
-
     framed = Image.new("RGBA", (size, size), (0, 0, 0, 0))
-    framed.paste(avatar, (0, 0), mask)
+    framed.paste(avatar, (0, 0), _circle_mask(size))
 
     ring = STEEL_DARK if defeated else CREAM
     ImageDraw.Draw(framed).ellipse([(1, 1), (size - 2, size - 2)], outline=ring, width=6)

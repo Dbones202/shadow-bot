@@ -125,6 +125,15 @@ class Settings:
     sonarr_root_folder: str | None
     #: Same idea as radarr_hidden_root_folders, for Sonarr series.
     sonarr_hidden_root_folders: frozenset[str]
+    #: The only Discord user ID allowed to run /archive commands. Deliberately
+    #: separate from bot_owner_ids and media_owner_id so archival access to
+    #: private story channels stays scoped to a single owner account.
+    #: Fail-closed when unset: /archive commands refuse everyone until set.
+    archive_owner_id: int | None = None
+    #: Directory on disk where story archives are written (e.g.
+    #: /var/lib/shadow-bot/archives). Unset falls back to the service default
+    #: (/var/lib/shadow-bot/archives).
+    archive_output_dir: Path | None = None
 
     @classmethod
     def from_environment(cls) -> Settings:
@@ -158,4 +167,6 @@ class Settings:
             sonarr_quality_profile_id=_optional_int("SONARR_QUALITY_PROFILE_ID"),
             sonarr_root_folder=_optional_str("SONARR_ROOT_FOLDER"),
             sonarr_hidden_root_folders=_string_set("SONARR_HIDDEN_ROOT_FOLDERS"),
+            archive_owner_id=_optional_snowflake("ARCHIVE_OWNER_ID"),
+            archive_output_dir=_optional_path("ARCHIVE_OUTPUT_DIR"),
         )

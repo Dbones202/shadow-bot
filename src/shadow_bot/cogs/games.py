@@ -23,6 +23,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
+import aiohttp
 import discord
 from discord import app_commands
 from discord.ext import commands, tasks
@@ -216,6 +217,8 @@ class GamesCog(commands.Cog):
         self.bot = bot
         #: One narration session per guild, alive for the length of one game.
         self._narrators: dict[int, NarrationSession] = {}
+        #: Per-guild avatar bytes cache scoped to the active game_id and avatar URL.
+        self._avatar_caches: dict[int, tuple[uuid.UUID, dict[tuple[int, str], bytes]]] = {}
 
     async def cog_load(self) -> None:
         # Registers the button template so clicks on messages posted before this
@@ -727,6 +730,7 @@ class GamesCog(commands.Cog):
                 return
             refunded = await game_db.cancel_game(session, game, reason="cancelled_by_admin")
 
+        self._avatar_caches.pop(interaction.guild_id, None)
         await interaction.response.send_message(
             f"Game cancelled. {len(refunded)} entry fee(s) refunded."
         )
@@ -821,6 +825,7 @@ class GamesCog(commands.Cog):
 
         if kind == "cancelled":
             self._narrators.pop(guild_id, None)
+            self._avatar_caches.pop(guild_id, None)
             await channel.send(
                 f"The {game_label} were called off — only {entrants} tribute(s) entered. "
                 "Entry fees have been refunded."
@@ -828,6 +833,7 @@ class GamesCog(commands.Cog):
             return
         if kind == "started":
             self._narrators[guild_id] = NarrationSession(library)
+            self._avatar_caches.pop(guild_id, None)
             await channel.send(f"**The {game_label} begin.** {entrants} tributes enter the arena.")
             return
 
@@ -859,6 +865,7 @@ class GamesCog(commands.Cog):
 
         await self._post(channel, embed, card)
         self._narrators.pop(guild_id, None)
+        self._avatar_caches.pop(guild_id, None)
 
         style = CurrencyStyle.from_settings(settings) if settings else None
         pot_text = format_money(outcome.pot, style) if style else str(outcome.pot)
@@ -900,6 +907,76 @@ class GamesCog(commands.Cog):
             rules.style,
         )
 
+    def _avatar_cache_for_game(
+        self, guild_id: int, game_id: uuid.UUID
+    ) -> dict[tuple[int, str], bytes]:
+        """Return the active avatar cache for ``(guild_id, game_id)``, replacing stale games."""
+        entry = self._avatar_caches.get(guild_id)
+        if entry is None or entry[0] != game_id:
+            cache: dict[tuple[int, str], bytes] = {}
+            self._avatar_caches[guild_id] = (game_id, cache)
+            return cache
+        return entry[1]
+
+    @staticmethod
+    def _avatar_key(guild: discord.Guild | None, user_id: int) -> tuple[int, str] | None:
+        """Cache key incorporating display_avatar.url so mid-game avatar changes refetch."""
+        member = guild.get_member(user_id) if guild else None
+        if member is None:
+            return None
+        display_avatar = getattr(member, "display_avatar", None)
+        url = getattr(display_avatar, "url", None)
+        if not isinstance(url, str):
+            return None
+        return (user_id, url)
+
+    async def _fetch_avatars_for_round(
+        self,
+        guild: discord.Guild | None,
+        game_id: uuid.UUID,
+        user_ids: list[int],
+    ) -> dict[int, bytes | None]:
+        """Deduplicate, reuse cached bytes, and concurrently fetch missing round avatars."""
+        unique_ids = list(dict.fromkeys(user_ids))
+        resolved: dict[int, bytes | None] = {}
+        guild_id = getattr(guild, "id", None) if guild is not None else None
+        cache = (
+            self._avatar_cache_for_game(guild_id, game_id) if isinstance(guild_id, int) else None
+        )
+        missing: list[tuple[int, tuple[int, str] | None]] = []
+
+        for uid in unique_ids:
+            key = self._avatar_key(guild, uid) if cache is not None else None
+            if cache is not None and key is not None and key in cache:
+                resolved[uid] = cache[key]
+            else:
+                missing.append((uid, key))
+
+        if missing:
+            results = await asyncio.gather(
+                *(self._avatar(guild, uid) for uid, _ in missing),
+                return_exceptions=True,
+            )
+            for data in results:
+                if isinstance(data, BaseException) and not isinstance(data, Exception):
+                    raise data
+            for (uid, key), data in zip(missing, results, strict=True):
+                if isinstance(data, Exception):
+                    LOGGER.warning(
+                        "Battle card avatar fetch failed for user %s",
+                        uid,
+                        exc_info=data,
+                    )
+                    data = None
+                resolved[uid] = data
+                # Only cache successful fetches so a transient CDN failure retries next round.
+                if cache is not None and key is not None and data is not None:
+                    for stale_key in [k for k in cache if k[0] == uid and k != key]:
+                        cache.pop(stale_key, None)
+                    cache[key] = data
+
+        return resolved
+
     async def _avatar(self, guild: discord.Guild | None, user_id: int) -> bytes | None:
         """Fetch one avatar, small. Failure is not an error — the card degrades."""
         member = guild.get_member(user_id) if guild else None
@@ -907,7 +984,13 @@ class GamesCog(commands.Cog):
             return None
         try:
             return await member.display_avatar.replace(size=256, format="png").read()
-        except (discord.HTTPException, discord.NotFound):
+        except (
+            discord.HTTPException,
+            discord.NotFound,
+            aiohttp.ClientError,
+            TimeoutError,
+            OSError,
+        ):
             return None
 
     async def _build_card(
@@ -941,19 +1024,26 @@ class GamesCog(commands.Cog):
 
         started = time.perf_counter()
         try:
-            # One fetch per face, cached by Discord's own CDN layer. Awaited
-            # sequentially: a round has at most six faces and gather() here buys
-            # milliseconds at the cost of burst-rate-limit risk.
+            # Deduplicated, per-game cached, and bounded concurrent fetch (at most six
+            # unique faces for the three pairs drawn on a card).
+            round_events = eliminations[:3]
+            needed_uids: list[int] = []
+            for event in round_events:
+                needed_uids.append(event.subject.user_id)
+                if event.kind is EventKind.KILL and event.victim is not None:
+                    needed_uids.append(event.victim.user_id)
+            avatars = await self._fetch_avatars_for_round(guild, game_id, needed_uids)
+
             pairs: list[tuple[cards.Fighter, cards.Fighter | None]] = []
-            for event in eliminations[:3]:
+            for event in round_events:
                 if event.kind is EventKind.KILL and event.victim is not None:
                     killer = cards.Fighter(
                         name=self._name(guild, event.subject.user_id),
-                        avatar=await self._avatar(guild, event.subject.user_id),
+                        avatar=avatars.get(event.subject.user_id),
                     )
                     victim = cards.Fighter(
                         name=self._name(guild, event.victim.user_id),
-                        avatar=await self._avatar(guild, event.victim.user_id),
+                        avatar=avatars.get(event.victim.user_id),
                         defeated=True,
                     )
                     pairs.append((killer, victim))
@@ -962,7 +1052,7 @@ class GamesCog(commands.Cog):
                         (
                             cards.Fighter(
                                 name=self._name(guild, event.subject.user_id),
-                                avatar=await self._avatar(guild, event.subject.user_id),
+                                avatar=avatars.get(event.subject.user_id),
                                 defeated=True,
                             ),
                             None,

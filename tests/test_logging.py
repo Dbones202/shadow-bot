@@ -1758,3 +1758,87 @@ async def test_outbox_skips_event_whose_lease_was_reclaimed() -> None:
         assert await service.flush_outbox_batch() == 0
     send_mock.assert_not_awaited()
     mark_mock.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("category", "event_type"),
+    [
+        (LogCategory.MEMBERS, "member_join"),
+        (LogCategory.VOICE, "voice_join"),
+    ],
+)
+async def test_record_server_event_skips_content_mode_query_when_content_is_none(
+    category: LogCategory,
+    event_type: str,
+) -> None:
+    bot = _make_bot()
+    service = AuditLogService(bot)  # type: ignore[arg-type]
+    service._ensured_guilds.add(100)
+    settings = CachedLogSettings(
+        enabled_categories=frozenset({"members", "voice"}),
+        category_channels={},
+        message_content_mode=MessageContentMode.DATABASE,
+        ignored_channel_ids=frozenset(),
+        media_log_channel_id=None,
+    )
+    read_mode = AsyncMock(return_value=MessageContentMode.CHANNEL)
+    insert_mock = AsyncMock()
+    with (
+        patch.object(service, "get_settings", AsyncMock(return_value=settings)),
+        patch(
+            "shadow_bot.services.audit_log.logging_db.read_content_mode_for_insert",
+            read_mode,
+        ),
+        patch("shadow_bot.services.audit_log.logging_db.insert_server_log_event", insert_mock),
+    ):
+        ok = await service.record_server_event(
+            SimpleNamespace(id=100),
+            category,
+            event_type,
+            subject_id=42,
+            content=None,
+        )
+
+    assert ok is True
+    read_mode.assert_not_awaited()
+    insert_mock.assert_awaited_once()
+    assert insert_mock.await_args.kwargs["content"] is None
+
+
+@pytest.mark.asyncio
+async def test_record_server_event_reads_committed_mode_when_content_present() -> None:
+    bot = _make_bot()
+    service = AuditLogService(bot)  # type: ignore[arg-type]
+    service._ensured_guilds.add(100)
+    settings = CachedLogSettings(
+        enabled_categories=frozenset({"messages"}),
+        category_channels={},
+        message_content_mode=MessageContentMode.CHANNEL,
+        ignored_channel_ids=frozenset(),
+        media_log_channel_id=None,
+    )
+    payload = {"content": "hello world"}
+    read_mode = AsyncMock(return_value=MessageContentMode.DATABASE)
+    insert_mock = AsyncMock()
+    with (
+        patch.object(service, "get_settings", AsyncMock(return_value=settings)),
+        patch(
+            "shadow_bot.services.audit_log.logging_db.read_content_mode_for_insert",
+            read_mode,
+        ),
+        patch("shadow_bot.services.audit_log.logging_db.insert_server_log_event", insert_mock),
+    ):
+        ok = await service.record_server_event(
+            SimpleNamespace(id=100),
+            LogCategory.MESSAGES,
+            "message_delete",
+            subject_id=42,
+            channel_id=1,
+            content=payload,
+        )
+
+    assert ok is True
+    read_mode.assert_awaited_once()
+    insert_mock.assert_awaited_once()
+    assert insert_mock.await_args.kwargs["content"] == payload

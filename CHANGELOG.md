@@ -5,6 +5,25 @@ All notable changes to Shadow Bot will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.21.0] - 2026-12-25
+
+### Added
+- **Private owner-only Story & Server Archive (`/archive status|list|server|channel`)**:
+  - Gated exclusively by `ARCHIVE_OWNER_ID` (never falls back to `BOT_OWNER_IDS`, `MEDIA_OWNER_ID`, guild owner, or Administrator; fails closed when unset) with ephemeral responses, defers, edits, and followups (falling back to an owner DM only if a long archive outlives Discord's 15-minute interaction token).
+  - Exports lossless UTF-8 JSON (including forwarded `message_snapshots` and `poll` payloads), readable Markdown story transcripts (optional consecutive-turn merging, OOC filtering, Tupperbox/PluralKit webhook speaker separation, forwarded snapshots, and polls), SSRF-hardened and 100 MB-capped Discord CDN media downloads, `manifest.json`, and a top-level `README.md` table of contents.
+  - Resilient handling of transient network errors and malformed media URLs, plus non-blocking `defer` on `/archive status` and `/archive list`.
+  - No database migration required. `deploy/shadow-bot.service` adds `StateDirectory=shadow-bot` (`StateDirectoryMode=0750`) so `/var/lib/shadow-bot/archives` is writable under `ProtectSystem=strict` (paths outside `/var/lib/shadow-bot` also require `ReadWritePaths=<dir>`).
+
+### Changed
+- **Performance optimizations**:
+  - Bounded concurrent media archiving (`asyncio.Semaphore(6)`), >= 512 KB buffered executor writes, and per-channel pre-resolved media paths in `services/archive.py`.
+  - Skipped the redundant `FOR SHARE` `read_content_mode_for_insert` query and row lock on non-message server events (`content is None`) in `services/audit_log.py`, preserving the committed-mode D2 guarantee whenever content is present.
+  - Cached 4x-supersampled battle-card circular alpha masks (`@lru_cache`) with eager `mask.load()` in `domain/cards.py`, and added deduplicated concurrent + per-game cached avatar fetching (invalidated on URL change, new game, cancel, or finish) in `cogs/games.py`.
+
+### Fixed
+- **Resilient battle-card avatar fetching (`cogs/games.py`)**: `_avatar` now degrades cleanly to `None` on `aiohttp.ClientError`, `TimeoutError`, and `OSError` in addition to Discord HTTP errors, and `_fetch_avatars_for_round` isolates per-fighter unexpected exceptions via `asyncio.gather(..., return_exceptions=True)` (logging a warning and keeping other resolved/cached avatars) while re-raising non-`Exception` `BaseException`s such as `asyncio.CancelledError`.
+- **Expired date in `tests/test_tickets_db.py`**: `test_conditional_inactivity_updates_respect_last_activity_cutoff` now derives `t0` from `datetime.now(UTC) + timedelta(days=1)` instead of a hardcoded `2026-12-11` timestamp that aged past `now()` on PostgreSQL 16 CI.
+
 ## [0.20.0] - 2026-12-11
 
 ### Added
