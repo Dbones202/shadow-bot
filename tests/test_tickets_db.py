@@ -414,7 +414,7 @@ async def test_dirty_flag_conditional_clear_and_member_refused_while_closing(ses
 
 
 async def test_conditional_inactivity_updates_respect_last_activity_cutoff(sessions) -> None:
-    t0 = datetime(2026, 12, 11, 10, 0, 0, tzinfo=UTC)
+    t0 = datetime.now(UTC) + timedelta(days=1)
     fresh = t0 + timedelta(hours=23)
     cutoff_warn = t0 + timedelta(hours=18)
     cutoff_close = t0 + timedelta(hours=12)

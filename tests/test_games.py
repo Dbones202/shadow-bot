@@ -183,3 +183,469 @@ def test_shares_beyond_the_field_are_ignored() -> None:
 
 def test_no_pot_pays_nothing() -> None:
     assert split_pot(0, {10: 1}) == {}
+
+
+# --- Battle-card avatar fetching & caching ------------------------------------
+
+
+def _make_games_cog():
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, MagicMock
+
+    from shadow_bot.cogs.games import GamesCog
+
+    class _SessionCM:
+        async def __aenter__(self):
+            return SimpleNamespace(get=AsyncMock(return_value=None))
+
+        async def __aexit__(self, *exc):
+            return False
+
+    class _Sessions:
+        def __call__(self):
+            return _SessionCM()
+
+        def begin(self):
+            return _SessionCM()
+
+    bot = SimpleNamespace(
+        database=SimpleNamespace(sessions=_Sessions()),
+        get_channel=MagicMock(return_value=None),
+        add_dynamic_items=MagicMock(),
+    )
+    return GamesCog(bot)  # type: ignore[arg-type]
+
+
+def _make_guild(guild_id: int, members: dict[int, tuple[str, str]]):
+    from types import SimpleNamespace
+
+    member_map = {
+        uid: SimpleNamespace(
+            id=uid,
+            display_name=name,
+            display_avatar=SimpleNamespace(url=url),
+        )
+        for uid, (name, url) in members.items()
+    }
+    return SimpleNamespace(id=guild_id, get_member=lambda uid: member_map.get(uid))
+
+
+def _make_round_outcome(round_number: int, events: list, *, finished: bool = False):
+    from types import SimpleNamespace
+
+    return SimpleNamespace(
+        round_number=round_number,
+        plan=SimpleNamespace(events=events, survivors=()),
+        finished=finished,
+        pot=0,
+        game_number=1,
+        winner_user_id=1 if finished else None,
+        standings={1: 1} if finished else {},
+    )
+
+
+def _kill_event(killer_id: int, victim_id: int):
+    from shadow_bot.domain.games import Event
+
+    return Event(
+        kind=EventKind.KILL,
+        subject=Tribute(user_id=killer_id, name=f"U{killer_id}"),
+        victim=Tribute(user_id=victim_id, name=f"U{victim_id}"),
+    )
+
+
+def _death_event(user_id: int):
+    from shadow_bot.domain.games import Event
+
+    return Event(
+        kind=EventKind.DEATH,
+        subject=Tribute(user_id=user_id, name=f"U{user_id}"),
+    )
+
+
+@pytest.mark.asyncio
+async def test_build_card_fetches_concurrently_and_deduplicates_round_avatars() -> None:
+    import asyncio
+    import uuid
+    from unittest.mock import patch
+
+    from shadow_bot.domain.cards import RenderResult
+
+    cog = _make_games_cog()
+    guild = _make_guild(
+        100,
+        {
+            1: ("Alpha", "https://cdn.example/1.png"),
+            2: ("Beta", "https://cdn.example/2.png"),
+            3: ("Gamma", "https://cdn.example/3.png"),
+        },
+    )
+    game_id = uuid.uuid4()
+    outcome = _make_round_outcome(
+        1,
+        [
+            _kill_event(1, 2),
+            _kill_event(1, 3),  # repeated killer 1 must be fetched once
+        ],
+    )
+
+    entered: list[int] = []
+    all_three_started = asyncio.Event()
+
+    async def fake_avatar(_guild, uid: int) -> bytes:
+        entered.append(uid)
+        if len(entered) == 3:
+            all_three_started.set()
+        await asyncio.wait_for(all_three_started.wait(), timeout=2.0)
+        return f"img-{uid}".encode()
+
+    captured_pairs = []
+
+    def fake_render(_name, _round_number, pairs):
+        captured_pairs.extend(pairs)
+        return RenderResult(png=b"png-bytes", render_ms=1.0, faces=4)
+
+    with (
+        patch.object(cog, "_avatar", side_effect=fake_avatar),
+        patch("shadow_bot.cogs.games.cards.render_duel", side_effect=fake_render),
+    ):
+        card = await cog._build_card(
+            outcome, guild, "Hungry Games", "round", game_id, spoiler=False
+        )
+
+    assert card is not None
+    assert sorted(entered) == [1, 2, 3]
+    assert len(captured_pairs) == 2
+    assert captured_pairs[0][0].avatar == b"img-1"
+    assert captured_pairs[0][1].avatar == b"img-2"
+    assert captured_pairs[1][0].avatar == b"img-1"
+    assert captured_pairs[1][1].avatar == b"img-3"
+
+
+@pytest.mark.asyncio
+async def test_avatar_cache_reuses_same_game_refetches_new_url_and_new_game() -> None:
+    import uuid
+    from unittest.mock import AsyncMock, patch
+
+    from shadow_bot.domain.cards import RenderResult
+
+    cog = _make_games_cog()
+    game_one = uuid.uuid4()
+    game_two = uuid.uuid4()
+    guild = _make_guild(
+        100,
+        {
+            1: ("Alpha", "https://cdn.example/1-v1.png"),
+            2: ("Beta", "https://cdn.example/2-v1.png"),
+        },
+    )
+    fetch = AsyncMock(side_effect=lambda _g, uid: f"bytes-{uid}".encode())
+    fake_result = RenderResult(png=b"png-bytes", render_ms=1.0, faces=2)
+
+    with (
+        patch.object(cog, "_avatar", fetch),
+        patch("shadow_bot.cogs.games.cards.render_duel", return_value=fake_result),
+    ):
+        # Round 1 fetches both avatars.
+        await cog._build_card(
+            _make_round_outcome(1, [_kill_event(1, 2)]),
+            guild,
+            "HG",
+            "round",
+            game_one,
+            spoiler=False,
+        )
+        assert fetch.await_count == 2
+
+        # Round 2 in same game with unchanged URLs reuses both cached avatars.
+        await cog._build_card(
+            _make_round_outcome(2, [_kill_event(1, 2)]),
+            guild,
+            "HG",
+            "round",
+            game_one,
+            spoiler=False,
+        )
+        assert fetch.await_count == 2
+
+        # Avatar URL change for user 1 triggers a fresh fetch only for user 1.
+        guild_updated = _make_guild(
+            100,
+            {
+                1: ("Alpha", "https://cdn.example/1-v2.png"),
+                2: ("Beta", "https://cdn.example/2-v1.png"),
+            },
+        )
+        await cog._build_card(
+            _make_round_outcome(3, [_kill_event(1, 2)]),
+            guild_updated,
+            "HG",
+            "round",
+            game_one,
+            spoiler=False,
+        )
+        assert fetch.await_count == 3
+        assert fetch.await_args.args[1] == 1
+
+        # A new game_id replaces the guild cache and refetches both avatars.
+        await cog._build_card(
+            _make_round_outcome(1, [_kill_event(1, 2)]),
+            guild_updated,
+            "HG",
+            "round",
+            game_two,
+            spoiler=False,
+        )
+        assert fetch.await_count == 5
+
+
+@pytest.mark.asyncio
+async def test_failed_avatar_fetch_is_not_cached_and_retries() -> None:
+    import uuid
+    from unittest.mock import AsyncMock, patch
+
+    from shadow_bot.domain.cards import RenderResult
+
+    cog = _make_games_cog()
+    guild = _make_guild(100, {1: ("Alpha", "https://cdn.example/1.png")})
+    game_id = uuid.uuid4()
+    fetch = AsyncMock(side_effect=[None, b"recovered"])
+    captured = []
+
+    def fake_render(_name, _round_number, pairs):
+        captured.append(pairs[0][0].avatar)
+        return RenderResult(png=b"png-bytes", render_ms=1.0, faces=1)
+
+    with (
+        patch.object(cog, "_avatar", fetch),
+        patch("shadow_bot.cogs.games.cards.render_duel", side_effect=fake_render),
+    ):
+        await cog._build_card(
+            _make_round_outcome(1, [_death_event(1)]),
+            guild,
+            "HG",
+            "round",
+            game_id,
+            spoiler=False,
+        )
+        await cog._build_card(
+            _make_round_outcome(2, [_death_event(1)]),
+            guild,
+            "HG",
+            "round",
+            game_id,
+            spoiler=False,
+        )
+        await cog._build_card(
+            _make_round_outcome(3, [_death_event(1)]),
+            guild,
+            "HG",
+            "round",
+            game_id,
+            spoiler=False,
+        )
+
+    assert fetch.await_count == 2
+    assert captured == [None, b"recovered", b"recovered"]
+
+
+@pytest.mark.asyncio
+async def test_avatar_cache_cleared_on_cancel_start_and_finish() -> None:
+    import uuid
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, patch
+
+    cog = _make_games_cog()
+    guild_id = 100
+    game_id = uuid.uuid4()
+    channel = SimpleNamespace(
+        guild=SimpleNamespace(id=guild_id, get_member=lambda _uid: None),
+        send=AsyncMock(),
+    )
+    cog.bot.get_channel = lambda _cid: channel
+
+    # 1) /hungrygames cancel command clears cache.
+    cog._avatar_caches[guild_id] = (game_id, {(1, "https://cdn.example/1.png"): b"a"})
+    interaction = SimpleNamespace(
+        guild_id=guild_id,
+        response=SimpleNamespace(send_message=AsyncMock()),
+    )
+    with (
+        patch.object(cog, "_can_manage_games", AsyncMock(return_value=True)),
+        patch("shadow_bot.cogs.games.game_db.active_game", AsyncMock(return_value=object())),
+        patch("shadow_bot.cogs.games.game_db.cancel_game", AsyncMock(return_value=[1])),
+    ):
+        await cog.cancel.callback(cog, interaction)
+    assert guild_id not in cog._avatar_caches
+
+    # 2) _advance cancellation clears cache.
+    cog._avatar_caches[guild_id] = (game_id, {(1, "https://cdn.example/1.png"): b"a"})
+    signup_game = SimpleNamespace(
+        id=game_id,
+        guild_id=guild_id,
+        channel_id=50,
+        status="signup",
+        style="standard",
+        outcome_winner=None,
+        outcome_killed_by=None,
+        outcome_killed_self=None,
+        signup_message_id=None,
+    )
+
+    class _SessionCM:
+        def __init__(self, obj):
+            self._obj = obj
+
+        async def __aenter__(self):
+            return SimpleNamespace(get=AsyncMock(return_value=self._obj))
+
+        async def __aexit__(self, *exc):
+            return False
+
+    cog.bot.database.sessions.begin = lambda: _SessionCM(signup_game)
+    with (
+        patch("shadow_bot.cogs.games.game_db.close_signups", AsyncMock(return_value=False)),
+        patch("shadow_bot.cogs.games.game_db.participants", AsyncMock(return_value=[])),
+        patch("shadow_bot.cogs.games.economy.get_settings", AsyncMock(return_value=None)),
+        patch.object(cog, "_library", AsyncMock(return_value=object())),
+        patch.object(cog, "_narrator", return_value=SimpleNamespace(pick=lambda *a, **k: "won")),
+    ):
+        await cog._advance(game_id)
+    assert guild_id not in cog._avatar_caches
+
+    # 3) _advance start clears any stale cache.
+    cog._avatar_caches[guild_id] = (uuid.uuid4(), {(1, "https://cdn.example/1.png"): b"old"})
+    with (
+        patch("shadow_bot.cogs.games.game_db.close_signups", AsyncMock(return_value=True)),
+        patch("shadow_bot.cogs.games.game_db.participants", AsyncMock(return_value=[1, 2, 3])),
+        patch("shadow_bot.cogs.games.economy.get_settings", AsyncMock(return_value=None)),
+        patch.object(
+            cog, "_library", AsyncMock(return_value=SimpleNamespace(lines_for=lambda *_: ()))
+        ),
+    ):
+        await cog._advance(game_id)
+    assert guild_id not in cog._avatar_caches
+
+    # 4) _advance finishing round clears cache.
+    running_game = SimpleNamespace(
+        id=game_id,
+        guild_id=guild_id,
+        channel_id=50,
+        status="running",
+        style="standard",
+        outcome_winner=None,
+        outcome_killed_by=None,
+        outcome_killed_self=None,
+        signup_message_id=None,
+    )
+    cog.bot.database.sessions.begin = lambda: _SessionCM(running_game)
+    cog._avatar_caches[guild_id] = (game_id, {(1, "https://cdn.example/1.png"): b"a"})
+    final_outcome = _make_round_outcome(3, [_death_event(2)], finished=True)
+    with (
+        patch("shadow_bot.cogs.games.game_db.run_round", AsyncMock(return_value=final_outcome)),
+        patch("shadow_bot.cogs.games.economy.get_settings", AsyncMock(return_value=None)),
+        patch.object(cog, "_library", AsyncMock(return_value=object())),
+        patch.object(cog, "_narrator", return_value=SimpleNamespace(pick=lambda *a, **k: "won")),
+        patch.object(cog, "_build_card", AsyncMock(return_value=None)),
+    ):
+        await cog._advance(game_id)
+    assert guild_id not in cog._avatar_caches
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "error_factory",
+    [
+        lambda: __import__("aiohttp").ClientError("connection reset"),
+        lambda: TimeoutError("timed out"),
+        lambda: OSError("network unreachable"),
+    ],
+)
+async def test_avatar_degrades_to_none_on_network_errors(error_factory) -> None:
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    cog = _make_games_cog()
+    asset = SimpleNamespace(read=AsyncMock(side_effect=error_factory()))
+    display_avatar = SimpleNamespace(replace=lambda **_kwargs: asset)
+    member = SimpleNamespace(id=1, display_avatar=display_avatar)
+    guild = SimpleNamespace(id=100, get_member=lambda uid: member if uid == 1 else None)
+
+    assert await cog._avatar(guild, 1) is None
+
+
+@pytest.mark.asyncio
+async def test_build_card_isolates_single_avatar_exception_and_keeps_others() -> None:
+    import uuid
+    from unittest.mock import patch
+
+    from shadow_bot.domain.cards import RenderResult
+
+    cog = _make_games_cog()
+    guild = _make_guild(
+        100,
+        {
+            1: ("Alpha", "https://cdn.example/1.png"),
+            2: ("Beta", "https://cdn.example/2.png"),
+            3: ("Gamma", "https://cdn.example/3.png"),
+        },
+    )
+    game_id = uuid.uuid4()
+    outcome = _make_round_outcome(
+        1,
+        [
+            _kill_event(1, 2),
+            _death_event(3),
+        ],
+    )
+
+    async def fake_avatar(_guild, uid: int) -> bytes:
+        if uid == 2:
+            raise RuntimeError("boom")
+        return f"img-{uid}".encode()
+
+    captured_pairs = []
+
+    def fake_render(_name, _round_number, pairs):
+        captured_pairs.extend(pairs)
+        return RenderResult(png=b"png-bytes", render_ms=1.0, faces=3)
+
+    with (
+        patch.object(cog, "_avatar", side_effect=fake_avatar),
+        patch("shadow_bot.cogs.games.cards.render_duel", side_effect=fake_render),
+    ):
+        card = await cog._build_card(
+            outcome, guild, "Hungry Games", "round", game_id, spoiler=False
+        )
+
+    assert card is not None
+    assert len(captured_pairs) == 2
+    assert captured_pairs[0][0].avatar == b"img-1"
+    assert captured_pairs[0][1].avatar is None
+    assert captured_pairs[1][0].avatar == b"img-3"
+
+    cache_game_id, cache = cog._avatar_caches[100]
+    assert cache_game_id == game_id
+    assert cache == {
+        (1, "https://cdn.example/1.png"): b"img-1",
+        (3, "https://cdn.example/3.png"): b"img-3",
+    }
+
+
+@pytest.mark.asyncio
+async def test_fetch_avatars_for_round_reraises_cancelled_error() -> None:
+    import asyncio
+    import uuid
+    from unittest.mock import patch
+
+    cog = _make_games_cog()
+    guild = _make_guild(100, {1: ("Alpha", "https://cdn.example/1.png")})
+
+    async def cancel_avatar(_guild, _uid: int) -> bytes:
+        raise asyncio.CancelledError()
+
+    with (
+        patch.object(cog, "_avatar", side_effect=cancel_avatar),
+        pytest.raises(asyncio.CancelledError),
+    ):
+        await cog._fetch_avatars_for_round(guild, uuid.uuid4(), [1])
