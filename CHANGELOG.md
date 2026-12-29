@@ -5,6 +5,24 @@ All notable changes to Shadow Bot will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.22.0] - 2026-12-29
+
+### Added
+- **Live media request status & `/media requests`**:
+  - Added `/media requests` (ephemeral, guild-only, accessible to allowlisted users and `MEDIA_OWNER_ID`) listing all pending bot-made media requests newest first with live status (`In library`, `Searching`, `Queued`, `Downloading` with progress/ETA, `Downloaded, waiting to import`, `Stalled`, `Not released yet`, `Not monitored`, `Not found yet`, `Removed from library`, `Status unavailable`), pagination (`MediaRequestsPagerView` with allowlist re-check on page turn), and owner-only requester attribution.
+  - Enriched `/request_movie` and `/request_tv` search results with live Radarr/Sonarr status and enabled buttons only for titles not yet in the library.
+  - Added inline post-request search follow-up (`FOLLOWUP_POLL_INTERVALS`) that updates the requester's ephemeral confirmation once Radarr/Sonarr starts downloading, confirms an unreleased title, detects a recent grab in history (avoiding false "not found" reports), or finishes searching.
+  - Added `allowlist_usernames` helper in `db/media.py`, `ArrNotFoundError`/`ArrBadRequestError` and explicit `LOOKUP_TIMEOUT`/`ADD_TIMEOUT` handling in `services/_arr_client.py`, queue details (`/api/v3/queue/details`) and grabbed history (`/api/v3/history/movie|series`) methods in Radarr/Sonarr clients, and pure status resolution/formatting/escaping logic in `domain/media.py`.
+
+### Changed
+- **Hidden-folder privacy (`domain/media.py`, `cogs/media.py`)**: `candidate_is_hidden` and `record_is_in_hidden_folder` now check both `path` and `rootFolderPath` with segment-boundary matching and fail closed when hidden root folders are configured and neither path is present. `/media requests` fails closed with a neutral `"couldn't be checked right now"` message when Radarr/Sonarr is unreachable and hidden folders are configured.
+- **Guild-only media commands**: `/request_movie`, `/request_tv`, and `/report_issue` now declare `guild_only=True`, with DM guards in both `_search` and `handle_selection` before any Arr API call.
+
+### Fixed
+- **Poller privacy & outage safety (`cogs/media.py`)**: Hidden downloaded titles are now marked `downloaded` silently without posting a Discord notification. HTTP 404 responses during polling only mark a request `failed` after confirming Radarr/Sonarr reachability (via another successful check or `get_system_status()`), leaving requests `pending` during outages.
+- **400 handling & duplicate-click safety (`cogs/media.py`)**: `ArrBadRequestError` on add never leaks raw Arr response bodies to Discord; non-hidden existing titles show clean live status while hidden/unverifiable titles return a generic failure message. Double-clicks and duplicate title claims in `ResultView` are ignored cleanly.
+- **Markdown escaping & queue aggregation (`domain/media.py`)**: Escaped Discord markdown metacharacters in untrusted titles/queries/usernames, deduplicated season-pack queue rows by `downloadId`, handled `size=0` and missing `timeleft`/`hasFile`/`statistics` safely, and matched only real search commands (ignoring `RefreshMovie`/`RefreshSeries` and `EpisodeSearch`) for search-completion detection.
+
 ## [0.21.0] - 2026-12-25
 
 ### Added

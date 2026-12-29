@@ -114,9 +114,15 @@ async def create_request(
 
 
 async def pending_requests(session: AsyncSession) -> Sequence[MediaRequest]:
-    """Everything the daily poller still needs to check on."""
+    """Everything the daily poller still needs to check on, newest first."""
     return (
-        (await session.execute(select(MediaRequest).where(MediaRequest.status == "pending")))
+        (
+            await session.execute(
+                select(MediaRequest)
+                .where(MediaRequest.status == "pending")
+                .order_by(MediaRequest.created_at.desc())
+            )
+        )
         .scalars()
         .all()
     )
@@ -125,6 +131,17 @@ async def pending_requests(session: AsyncSession) -> Sequence[MediaRequest]:
 async def mark_downloaded(session: AsyncSession, request: MediaRequest) -> None:
     request.status = "downloaded"
     request.notified_at = datetime.now(UTC)
+
+
+async def mark_failed(session: AsyncSession, request: MediaRequest) -> None:
+    request.status = "failed"
+
+
+async def allowlist_usernames(session: AsyncSession) -> dict[int, str]:
+    """Map allowlisted user ids to their cached display usernames."""
+    return {
+        entry.user_id: entry.username for entry in await list_allowed(session) if entry.username
+    }
 
 
 async def find_request_by_title(session: AsyncSession, title: str) -> MediaRequest | None:
