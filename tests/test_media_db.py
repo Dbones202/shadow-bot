@@ -6,6 +6,7 @@ test_economy_db.py's module docstring for how to run these locally.
 from __future__ import annotations
 
 import os
+from datetime import UTC, datetime, timedelta
 
 import pytest
 import pytest_asyncio
@@ -244,3 +245,79 @@ async def test_set_media_channel_persists_and_clears(sessions) -> None:
 
     async with sessions() as session:
         assert await media_db.get_media_channel(session, 1) is None
+
+
+async def test_pending_requests_orders_newest_first(sessions) -> None:
+    t0 = datetime.now(UTC)
+    async with sessions.begin() as session:
+        older = await media_db.create_request(
+            session,
+            guild_id=1,
+            channel_id=2,
+            requested_by=ALICE,
+            media_type="movie",
+            external_id=1,
+            tmdb_id=10,
+            tvdb_id=None,
+            imdb_id=None,
+            title="Older Movie",
+            year=2020,
+        )
+        newer = await media_db.create_request(
+            session,
+            guild_id=1,
+            channel_id=2,
+            requested_by=BOB,
+            media_type="movie",
+            external_id=2,
+            tmdb_id=20,
+            tvdb_id=None,
+            imdb_id=None,
+            title="Newer Movie",
+            year=2024,
+        )
+        older.created_at = t0 - timedelta(hours=2)
+        newer.created_at = t0 - timedelta(minutes=5)
+
+    async with sessions() as session:
+        pending = await media_db.pending_requests(session)
+    assert [r.title for r in pending] == ["Newer Movie", "Older Movie"]
+
+
+async def test_mark_failed_drops_it_out_of_pending(sessions) -> None:
+    async with sessions.begin() as session:
+        request = await media_db.create_request(
+            session,
+            guild_id=1,
+            channel_id=2,
+            requested_by=ALICE,
+            media_type="movie",
+            external_id=303,
+            tmdb_id=3030,
+            tvdb_id=None,
+            imdb_id=None,
+            title="Removed Movie",
+            year=2021,
+        )
+        await session.flush()
+        request_id = request.id
+
+    async with sessions.begin() as session:
+        row = await session.get(MediaRequest, request_id)
+        await media_db.mark_failed(session, row)
+
+    async with sessions() as session:
+        assert await media_db.pending_requests(session) == []
+        stored = await session.get(MediaRequest, request_id)
+    assert stored is not None
+    assert stored.status == "failed"
+
+
+async def test_allowlist_usernames_returns_non_empty_usernames(sessions) -> None:
+    async with sessions.begin() as session:
+        await media_db.allow_user(session, user_id=ALICE, username="Alice", added_by=OWNER)
+        await media_db.allow_user(session, user_id=BOB, username="", added_by=OWNER)
+
+    async with sessions() as session:
+        usernames = await media_db.allowlist_usernames(session)
+    assert usernames == {ALICE: "Alice"}

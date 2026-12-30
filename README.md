@@ -37,9 +37,9 @@ separate container over the private LAN.
 - `/leaderboard` and `/gamestats` — nine statistics over every completed game
 - Editable narration — global defaults live in plain text files (`EVENTS_DIR`), and each server can add, list, remove, or reset custom per-guild lines live from Discord with `/flavor add|list|remove|reset|placeholders`
 - `/ping` — Discord gateway latency and PostgreSQL reachability
-- `/request_movie`, `/request_tv` — search Radarr/Sonarr and request with a button click; a daily
-  poller replies in the request channel once the download finishes
+- `/request_movie`, `/request_tv` — search Radarr/Sonarr with live library/queue status and request with a button click; inline follow-up reports download/search progress immediately, and a daily poller replies once the download finishes
 - `/media allow|revoke|list` — a single owner id controls the global allowlist of who can request
+- `/media requests` — ephemeral list of pending bot-made media requests with live status and pagination (allowlisted users + media owner; requester attribution shown to `MEDIA_OWNER_ID` only)
 - `/media channel set|clear|show` — per-server media broadcast channel for requests, issue reports, and download completions
 - `/report_issue` — flag a problem with something already in Plex, credited back to the original
   requester when a title match is found
@@ -115,11 +115,12 @@ See `ECONOMY_SPEC.md` for the economy foundation.
 | `/flavor reset <category> <outcome>` | `manage_settings` | Clears all custom lines for a section so the server uses the default library again. |
 | `/flavor placeholders <category> <outcome>` | `manage_settings` | Lists valid `{placeholders}` and sample rendered values for a section. |
 | `/ping` | Anyone | Connectivity check. |
-| `/request_movie <title>` | On the media allowlist | Searches Radarr, shows up to 5 results with poster, title(year), and an IMDb link; a button adds the pick. |
-| `/request_tv <title>` | On the media allowlist | Same, against Sonarr. Requests the whole series — every season monitored and searched. |
+| `/request_movie <title>` | On the media allowlist (guild-only) | Searches Radarr, shows up to 5 results with poster, title(year), IMDb link, and live status; a button adds picks not yet in the library and posts an inline search follow-up. |
+| `/request_tv <title>` | On the media allowlist (guild-only) | Same, against Sonarr. Requests the whole series — every season monitored and searched. |
 | `/media allow <member>` | The media owner | Grants a member access to `/request_movie` and `/request_tv`, in every server. |
 | `/media revoke <member>` | The media owner | Removes that access. |
 | `/media list` | The media owner | Everyone currently allowed to request media. |
+| `/media requests` | On the media allowlist / Media owner | Shows pending bot-made media requests (ephemeral, paginated) with live Radarr/Sonarr status. Requester attribution is visible only to `MEDIA_OWNER_ID`. |
 | `/media channel set <channel>` | `manage_settings` / Media owner | Sets this server's media broadcast channel for requests, issue reports, and download notifications. |
 | `/media channel clear` | `manage_settings` / Media owner | Clears this server's media broadcast channel (download notices fall back to the request channel). |
 | `/media channel show` | Anyone | Shows this server's configured media broadcast channel. |
@@ -258,24 +259,36 @@ hidden `join` from the members who need it.
 
 ### Media requests
 
-`/request_movie` and `/request_tv` search Radarr/Sonarr's own `lookup` endpoints — the same search
-those apps use internally — so no separate IMDb/TVDB API key is needed. Results show a poster,
-title(year), and an IMDb link built from the `imdbId` the lookup already returns, with a button per
-result. Picking one adds it to Radarr/Sonarr using whichever quality profile and root folder is
-configured (`RADARR_QUALITY_PROFILE_ID`/`RADARR_ROOT_FOLDER`, and the Sonarr equivalents) — or,
-left unset, the first one Radarr/Sonarr reports, since most setups only have one.
+`/request_movie` and `/request_tv` (both guild-only) search Radarr/Sonarr's own `lookup`
+endpoints — the same search those apps use internally — so no separate IMDb/TVDB API key is needed.
+Results show a poster, title(year), an IMDb link built from the `imdbId` the lookup already returns,
+and live status (`Not in library`, `In library`, `Searching`, `Queued for download`, `Downloading`
+with progress/ETA, `Downloaded, waiting to import`, `Stalled`, `Not released yet`, `In Radarr/Sonarr (not monitored)`,
+`Not found yet`, or `Status unavailable`), with request buttons enabled only for titles not yet in
+the library. Picking one immediately confirms the request, adds it to Radarr/Sonarr using whichever
+quality profile and root folder is configured (`RADARR_QUALITY_PROFILE_ID`/`RADARR_ROOT_FOLDER`, and
+the Sonarr equivalents — or the first one returned when unset), and edits the ephemeral response
+with a short post-request search follow-up.
 
 TV requests always add the **whole series**: every season monitored, every missing episode
 searched. There is no per-season picker.
 
+**Tracking pending requests.** `/media requests` is an ephemeral, paginated view available to
+everyone on the media allowlist and `MEDIA_OWNER_ID`. It is strictly scoped to pending requests
+created through the bot (never unrelated items sitting in Radarr/Sonarr) and shows live status for
+each item. Non-owner allowlisted users see request status with no requester mention, name, or ID;
+only `MEDIA_OWNER_ID` sees who requested each title.
+
 **Private libraries stay invisible.** `RADARR_HIDDEN_ROOT_FOLDERS` and
 `SONARR_HIDDEN_ROOT_FOLDERS` (comma-separated root folder paths, e.g.
-`/opt/plextnas/Movies_Private`) are excluded from search results entirely —
-`domain.media.filter_hidden_root_folders` drops a matching title before anything is shown,
-rather than showing it with a disabled "already in library" button. Radarr/Sonarr's lookup
-endpoint returns the full existing record (folder included) for anything already added, and
-nothing folder-related for a title that isn't, so nothing not-yet-added can ever match a
-hidden folder — it has no folder yet. Leaving this unset searches every configured library.
+`/opt/plextnas/Movies_Private`) are excluded from search results, `/media requests`, HTTP 400
+re-checks, and poller notifications — `domain.media.filter_hidden_root_folders` and
+`record_is_in_hidden_folder` check both `path` and `rootFolderPath` with segment-boundary matching
+(so `/opt/plextnas/Movies_Private2` is not confused with `/opt/plextnas/Movies_Private`). For any
+title already in the library, if hidden folders are configured and neither `path` nor
+`rootFolderPath` is present (or Radarr/Sonarr cannot be reached to verify the folder), the bot
+fails closed and omits the title rather than leaking whether it exists. Leaving these unset
+searches every configured library.
 
 Access is gated by a single global allowlist (`media_allowlist` — no `guild_id` column), because
 one Radarr/Sonarr pair serves every server the bot is in. Only `MEDIA_OWNER_ID` can change who is
